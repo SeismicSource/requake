@@ -61,6 +61,14 @@ The spatial search uses a
 over the 3‑D Cartesian coordinates of the events on the unit sphere,
 which makes the neighbour lookup very fast even for large catalogs.
 
+The catalog is then visited along a spatial curve instead of the
+origin-time order, so that the pairs sharing a waveform are processed
+close in time and the in-memory cache keeps the neighbourhood of the
+current event.  This changes the processing order only, not the pairs
+that are found; set ``catalog_scan_spatial_order`` to ``false`` to
+visit the catalog in the stored order, for instance to compare the two
+runs.
+
 If ``catalog_search_range`` is set to zero (or negative), *every*
 possible event pair is considered — useful for small catalogs, but
 impractical for large ones.
@@ -162,7 +170,11 @@ specific number.
 
 Each worker maintains its own in-memory waveform cache (sized by
 ``catalog_waveform_cache_size_parallel``, or derived automatically)
-to minimise inter-process communication.
+to minimise inter-process communication.  Because the pairs arrive in
+spatial order, each worker cycles through a small set of neighbouring
+events: size the cache to hold at least a few times the average number
+of pairs per event, so that the neighbourhood stays in memory instead
+of being evicted.
 
 
 Resuming an interrupted scan
@@ -235,3 +247,6 @@ Performance tips
 * **Limit memory.**  If you hit memory limits, reduce
   ``catalog_waveform_cache_size`` and let the on-disk cache handle
   persistence instead.
+
+See :doc:`performances` for measured runtimes and for how the number
+of pairs, the cache and the number of workers add up to a wall time.

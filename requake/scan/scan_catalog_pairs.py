@@ -20,6 +20,8 @@ from ..database.pairs import read_event_key_rows, read_packed_pair_ids
 
 logger = logging.getLogger('scan_catalog')
 _EARTH_RADIUS_KM = 6371.0088
+# Bits per axis of the Z-order grid used to order the catalog.
+_ZORDER_BITS = 10
 
 
 def _build_spatial_index(catalog):
@@ -45,6 +47,52 @@ def _build_spatial_index(catalog):
     return coords, tree, chord_dist
 
 
+def _interleave_bits(values, bits=_ZORDER_BITS):
+    """Spread the low *bits* of each value into every other bit."""
+    spread = np.zeros_like(values)
+    for bit in range(bits):
+        spread |= ((values >> bit) & 1) << (2 * bit)
+    return spread
+
+
+def spatial_order_indices(catalog):
+    """
+    Return catalog indices ordered along a Z-order (Morton) curve.
+
+    Consecutive pairs then share their waveforms: the events near the
+    one being processed stay in the per-worker in-memory cache, instead
+    of being scattered over the whole catalog as they are in the
+    origin-time order.
+
+    :param catalog: a catalog of events
+    :type catalog: RequakeCatalog
+    :return: index array, or ``None`` when the catalog cannot be sorted
+    :rtype: numpy.ndarray or None
+    """
+    nevents = len(catalog)
+    if nevents < 3:
+        return None
+    lats = np.array([ev.lat for ev in catalog], dtype=float)
+    lons = np.array([ev.lon for ev in catalog], dtype=float)
+    if not (np.all(np.isfinite(lats)) and np.all(np.isfinite(lons))):
+        return None
+    # Scale longitudes by the mean latitude so that grid cells are
+    # roughly square in kilometres.
+    cos_lat = np.cos(np.radians(np.mean(lats)))
+    x_km = lons * cos_lat
+    x_span = float(np.ptp(x_km))
+    y_span = float(np.ptp(lats))
+    if x_span <= 0 or y_span <= 0:
+        return None
+    x = (x_km - x_km.min()) / x_span
+    y = (lats - lats.min()) / y_span
+    grid = 1 << _ZORDER_BITS
+    ix = np.minimum((x * grid).astype(np.int64), grid - 1)
+    iy = np.minimum((y * grid).astype(np.int64), grid - 1)
+    keys = _interleave_bits(ix) | (_interleave_bits(iy) << 1)
+    return np.argsort(keys, kind='stable')
+
+
 def build_valid_pair_indices(catalog):
     """Build grouped event-pair indices using int32 storage."""
     nevents = len(catalog)
@@ -64,6 +112,9 @@ def build_valid_pair_indices(catalog):
             dtype=np.int32,
         )
         neighbors = neighbors[neighbors > idx]
+        # Processing neighbours in index order keeps the waveform cache
+        # accesses monotonic, which greatly improves locality.
+        neighbors.sort()
         grouped_seconds.append(neighbors)
         n_neighbors = len(neighbors)
         counts[idx] = n_neighbors

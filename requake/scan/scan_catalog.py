@@ -47,6 +47,7 @@ from .scan_catalog_pairs import (
     load_existing_pair_ids,
     log_pair_grouping_stats,
     mask_existing_pair_indices,
+    spatial_order_indices,
 )
 from .scan_catalog_helpers import (
     log_memory_usage,
@@ -107,6 +108,42 @@ def _ask_scan_action(scan_row):
         if action is not None:
             return action
         print('Invalid choice. Please type r, c, n, or a.')
+
+
+def _order_catalog_spatially(catalog):
+    """
+    Reorder the catalog to improve waveform-cache locality.
+
+    Events are visited along a Z-order curve instead of the origin-time
+    order, so that the events around the one being processed stay in
+    the per-worker in-memory cache.  The set of event pairs, and hence
+    the scan result, is unchanged.
+    """
+    search_range = config.get('catalog_search_range', 0) or 0
+    if float(search_range) <= 0:
+        logger.info(
+            '[rq:scan] Catalog left in origin-time order: '
+            'catalog_search_range is not positive'
+        )
+        return
+    if not bool(config.get('catalog_scan_spatial_order', True)):
+        logger.info('[rq:scan] Spatial catalog ordering disabled')
+        return
+    t_start = time.monotonic()
+    order = spatial_order_indices(catalog)
+    if order is None:
+        logger.info(
+            '[rq:scan] Catalog left in origin-time order: '
+            'coordinates are not usable for spatial ordering'
+        )
+        return
+    catalog[:] = [catalog[idx] for idx in order]
+    order_dt = time.monotonic() - t_start
+    logger.info(
+        f'[rq:scan] Catalog reordered along a spatial curve '
+        f'in {order_dt:.1f}s, to keep neighbouring events together '
+        f'in the waveform cache'
+    )
 
 
 def _process_pairs(catalog, scan_id, continue_scan=False, slurm_context=None):
@@ -255,6 +292,7 @@ def scan_catalog():
         f'[rq:scan] {nevents:n} events read from catalog {catalog_id} '
         f'in db file {display_db_path()}'
     )
+    _order_catalog_spatially(catalog)
     params = scan_parameters()
     params_hash = parameters_digest(params)
     scan_id, action = _select_scan_action(catalog_id, params_hash)

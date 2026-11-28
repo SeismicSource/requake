@@ -67,17 +67,23 @@ Where the time goes
 -------------------
 
 Waveform retrieval dominates the cost of a pair: it takes 16 of the
-20 ms of worker time, that is 81%.  The in-memory waveform cache serves
-about half of the lookups, because consecutive pairs share their first
-event, and the on-disk cache answers more than 99.9% of the remaining
-ones, so the scan is not waiting for the network.
+20 ms of worker time, that is 81%.  In a catalog visited in
+origin-time order the in-memory waveform cache serves about half of the
+lookups, because consecutive pairs share only their first waveform;
+the scan now visits the catalog in spatial order, which turns most of
+the second waveforms into hits as well (see `Making a scan faster`_).  The
+on-disk cache answers more than 99.9% of the remaining lookups, so the
+scan is not waiting for the network.
 
 The 64 workers were busy only about half of the time: the scan
 processed 1,570 pairs/s, against the 3,200 pairs/s that the workers
 would sustain if they spent all their time on the 20 ms of work per
 pair.  The rest of the time is spent outside the worker code, in the
 parent process that distributes the pairs and writes the results to
-the :doc:`output database <database_schemas>`.
+the :doc:`output database <database_schemas>`.  That process now keeps
+the database open across batches: reopening it every hundred pairs
+meant a journal checkpoint each time, which on a shared filesystem can
+hold the whole scan to about a thousand pairs per second.
 
 A faster CPU or more workers therefore help only as long as the
 storage keeps up: the number of pairs, and the speed at which the
@@ -111,6 +117,53 @@ report that gives the total elapsed time and the average rate, so you
 can compare your run with these numbers and estimate the time left
 from the pairs that are still to be processed.
 
+
+Making a scan faster
+---------------------
+
+The wall time is set by the number of pairs, the cost of one pair, the
+number of workers, and how many waveforms the workers find in memory.
+
+*Pairs.*  The pair count grows with the square of the catalog size and,
+for a catalog spread over a region, with the square of
+``catalog_search_range``: halving the radius divides the pairs by about
+four, while a tighter magnitude or depth selection shrinks the catalog
+that is squared.  Acting on either is far more effective than any code
+change, and is the first thing to do when the estimate above does not
+fit in the job limit.
+
+*Cost of a pair.*  Waveform retrieval dominates, and it is a random
+read of one window from ``waveform_cache.sqlite``.  On a shared
+scratch filesystem that read costs tens of milliseconds; on node-local
+storage it costs a fraction of one.  Copy the prefetched cache to a
+local path before the job and point
+``catalog_waveform_disk_cache_path`` at the copy, as described in
+:doc:`wfcache`.
+
+*Cache hits.*  A pair needs two waveforms, and in origin-time order the
+second one is almost always a miss: the in-memory cache answers about
+half of the lookups whatever its size.  The spatial order above makes
+consecutive pairs share their waveforms, so each worker keeps a
+neighbourhood of events in its cache.  Size
+``catalog_waveform_cache_size_parallel`` to hold a few times the
+average number of pairs per event, which the scan prints as
+``avg consecutive pairs per first event``.
+
+*Workers.*  Each worker holds its own copy of the traces it caches, so
+the worker count, the cache size per worker and the trace length
+together set the memory use.  When the workers are waiting on storage,
+as in the reference run above, more workers than cores can help; when
+they are computing, it cannot.
+
+*Nodes.*  ``requake scan catalog`` runs on a single node: one parent
+process builds the pair list and writes the results to one SQLite
+file.  Running the same scan on several nodes is not supported, because
+concurrent writers to a SQLite database on a shared filesystem are not
+safe.  To use more than one node today, split the problem instead:
+scan disjoint groups of events, each into its own output directory,
+with a margin of ``catalog_search_range`` around the groups so that the
+pairs across their boundaries are found too.  The resulting pair tables
+can be combined offline; Requake has no command for this yet.
 
 
 Family builds
