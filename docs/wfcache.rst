@@ -24,6 +24,29 @@ All subcommands support ``-h`` for detailed help (e.g.,
 ``requake wfcache prefetch -h``).
 
 
+Cache location
+--------------
+
+By default the cache is the file ``waveform_cache.sqlite`` in the
+output directory.  Set ``catalog_waveform_disk_cache_path`` to keep it
+elsewhere — typically on a node-local filesystem of a cluster, because
+a scan reads the cache one window at a time, at random, and every read
+pays the latency of the filesystem that holds it.
+
+All ``requake wfcache`` subcommands and the scan read the same setting,
+so a prefetch run and a scan must agree on it.  On a cluster, populate
+the shared cache with ``wfcache prefetch``, copy the file to the
+node-local path at the start of the job, and point the scan at the
+copy.
+
+.. note::
+
+   Windows fetched during a scan are written to the cache that is in
+   use, so they land in the local copy and not in the shared one.  A
+   prefetch run that covers the catalog leaves nothing to fetch, and
+   the local copy stays read-only.
+
+
 prefetch
 --------
 

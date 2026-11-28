@@ -4,6 +4,22 @@ Copyright (c) 2021-2026 Claudio Satriano <satriano@ipgp.fr>
 
 ## [unreleased]
 
+- Catalog scans visit the catalog along a spatial curve, so consecutive
+  pairs share their waveforms: large scans no longer answer only half
+  of the cache lookups with the in-memory cache.  Set
+  ``catalog_scan_spatial_order`` to ``false`` to restore the old order.
+- New ``catalog_waveform_disk_cache_path`` option to keep the waveform
+  cache outside the output directory, for instance on a node-local
+  filesystem.
+- Waveform cache lookups no longer repeat a filesystem ``mkdir`` and
+  ``stat`` of the output directory, which was slow on network storage.
+- ``scan catalog --resume`` drops the pairs already stored in place, so
+  resuming a multi-billion-pair scan no longer needs several extra
+  copies of the pair list.
+- The scan keeps its output database open across batches instead of
+  reopening it every hundred pairs, which on a network filesystem cost
+  a WAL checkpoint each time and could cap the scan at a thousand
+  pairs per second.
 - ``wfcache prefetch`` can now run as several instances on the same
   output directory: each instance claims the windows it downloads, so
   no window is downloaded twice.

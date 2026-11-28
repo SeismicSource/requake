@@ -221,6 +221,12 @@ Performance tips
   local SQLite cache, letting the scan read from disk instead of the
   network.
 
+* **Put the waveform cache on fast storage.**  A scan reads the cache
+  one window at a time, at random, so a cache on network storage makes
+  each pair wait for a round trip.  Set
+  ``catalog_waveform_disk_cache_path`` to a node-local path and copy
+  the prefetched file there before the scan; see :doc:`wfcache`.
+
 * **Tune the search radius.**  A larger ``catalog_search_range`` finds
   more candidate pairs but increases runtime.  Choose a value that
   reflects the maximum expected distance between repeating events in

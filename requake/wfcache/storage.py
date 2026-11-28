@@ -106,6 +106,14 @@ _CACHE_BATCH_ACTIVE = False
 _FAILURE_LIMITS = None
 # Identity of this process in the prefetch_claims table.
 _OWNER_TOKEN = None
+# Memoized cache database path and existence flag for this process.
+_CACHE_PATH = None
+_CACHE_PATH_KEY = None
+_CACHE_FILE_EXISTS = None
+_CACHE_EXISTS_CHECKED_AT = 0.0
+# How often a missing cache file is looked for again: a prefetch run may
+# create it while a scan is starting.
+_CACHE_EXISTS_RECHECK_S = 60.0
 
 
 def _claim_owner_token():
@@ -169,16 +177,73 @@ def _ns_to_utc(value):
 
 
 def get_waveform_cache_db_path():
-    """Return path to the SQLite waveform cache database file."""
-    if not bool(getattr(config, 'catalog_waveform_disk_cache_enabled', True)):
-        return None
+    """
+    Return path to the SQLite waveform cache database file.
+
+    The path is ``catalog_waveform_disk_cache_path`` when set, and
+    ``OUTDIR/waveform_cache.sqlite`` otherwise.  The result is memoized
+    for the lifetime of the process: resolving the path creates its
+    directory if needed, and a ``mkdir`` on a network filesystem is far
+    too expensive to repeat on every cache lookup.
+    """
+    global _CACHE_PATH  # pylint: disable=global-statement
+    global _CACHE_PATH_KEY  # pylint: disable=global-statement
+    global _CACHE_FILE_EXISTS  # pylint: disable=global-statement
+    global _CACHE_EXISTS_CHECKED_AT  # pylint: disable=global-statement
+
+    enabled = bool(
+        config.get('catalog_waveform_disk_cache_enabled', True)
+    )
+    explicit = config.get('catalog_waveform_disk_cache_path')
+    if explicit:
+        explicit = str(explicit)
     args = getattr(config, 'args', None)
     outdir = getattr(args, 'outdir', None)
-    if outdir is None:
-        return None
-    outdir_path = Path(outdir)
-    outdir_path.mkdir(parents=True, exist_ok=True)
-    return outdir_path / 'waveform_cache.sqlite'
+    key = (
+        enabled,
+        explicit,
+        None if outdir is None else str(outdir),
+    )
+    if key == _CACHE_PATH_KEY:
+        return _CACHE_PATH
+    path = None
+    if enabled and explicit:
+        path = Path(explicit)
+        path.parent.mkdir(parents=True, exist_ok=True)
+    elif enabled and outdir is not None:
+        outdir_path = Path(outdir)
+        outdir_path.mkdir(parents=True, exist_ok=True)
+        path = outdir_path / 'waveform_cache.sqlite'
+    # Publish the path and its key together, and only once the path is
+    # fully resolved: concurrent callers must never see a half-updated
+    # memo and get a spurious ``None``.
+    _CACHE_PATH = path
+    _CACHE_FILE_EXISTS = None
+    _CACHE_EXISTS_CHECKED_AT = 0.0
+    _CACHE_PATH_KEY = key
+    return _CACHE_PATH
+
+
+def _cache_file_exists(cache_path):
+    """
+    Return whether the cache database file exists.
+
+    A ``stat`` on a network filesystem costs a round trip, so the answer
+    is memoized: a positive answer is kept for the lifetime of the
+    process, while a missing file is looked for again every minute, in
+    case a prefetch run creates it.  Opening a connection also sets the
+    flag, because that is what creates the file.
+    """
+    global _CACHE_FILE_EXISTS  # pylint: disable=global-statement
+    global _CACHE_EXISTS_CHECKED_AT  # pylint: disable=global-statement
+    now = time.monotonic()
+    if _CACHE_FILE_EXISTS is not True and (
+        _CACHE_FILE_EXISTS is None
+        or now - _CACHE_EXISTS_CHECKED_AT >= _CACHE_EXISTS_RECHECK_S
+    ):
+        _CACHE_FILE_EXISTS = cache_path.exists()
+        _CACHE_EXISTS_CHECKED_AT = now
+    return bool(_CACHE_FILE_EXISTS)
 
 
 def _connect_cache_db(cache_path):
@@ -218,6 +283,7 @@ def _get_cache_connection(cache_path):
     global _CACHE_CONN  # pylint: disable=global-statement
     global _CACHE_CONN_PATH  # pylint: disable=global-statement
     global _CACHE_CONN_PID  # pylint: disable=global-statement
+    global _CACHE_FILE_EXISTS  # pylint: disable=global-statement
 
     current_pid = os.getpid()
     if (
@@ -230,6 +296,7 @@ def _get_cache_connection(cache_path):
     _CACHE_CONN = _connect_cache_db(cache_path)
     _CACHE_CONN_PATH = cache_path
     _CACHE_CONN_PID = current_pid
+    _CACHE_FILE_EXISTS = True
     return _CACHE_CONN
 
 
@@ -296,7 +363,7 @@ def _trace_to_mseed_blob(tr):
 def read_waveform_from_cache(evid, trace_id, starttime, endtime):
     """Read a waveform from SQLite cache, returning None on miss."""
     cache_path = get_waveform_cache_db_path()
-    if cache_path is None or not cache_path.exists():
+    if cache_path is None or not _cache_file_exists(cache_path):
         return None
     key = _cache_key(evid, trace_id, starttime, endtime)
     req_start_ns = key[2]
@@ -372,7 +439,7 @@ def is_waveform_cached(evid, trace_id, starttime, endtime):
     exact-match-then-covering-window lookup.
     """
     cache_path = get_waveform_cache_db_path()
-    if cache_path is None or not cache_path.exists():
+    if cache_path is None or not _cache_file_exists(cache_path):
         return False
     key = _cache_key(evid, trace_id, starttime, endtime)
     conn = _get_cache_connection(cache_path)
@@ -463,7 +530,7 @@ def write_cache_meta(key, value):
 def read_cache_meta(key):
     """Read a value from cache_meta, returning None if absent."""
     cache_path = get_waveform_cache_db_path()
-    if cache_path is None or not cache_path.exists():
+    if cache_path is None or not _cache_file_exists(cache_path):
         return None
     conn = _get_cache_connection(cache_path)
     row = conn.execute(
@@ -639,7 +706,7 @@ def renew_prefetch_claim(trace_id, starttime, endtime, ttl_s=None):
 def purge_expired_prefetch_claims():
     """Delete expired claims, returning the number of removed rows."""
     cache_path = get_waveform_cache_db_path()
-    if cache_path is None or not cache_path.exists():
+    if cache_path is None or not _cache_file_exists(cache_path):
         return 0
     conn = _get_cache_connection(cache_path)
     now_ns = _utc_to_ns(UTCDateTime())
@@ -693,7 +760,7 @@ def release_all_prefetch_claims():
 def clear_prefetch_claims():
     """Delete all claims, returning the number of removed rows."""
     cache_path = get_waveform_cache_db_path()
-    if cache_path is None or not cache_path.exists():
+    if cache_path is None or not _cache_file_exists(cache_path):
         return 0
     conn = _get_cache_connection(cache_path)
 
@@ -706,7 +773,7 @@ def clear_prefetch_claims():
 def list_prefetch_claims():
     """Return all claim rows, oldest group first."""
     cache_path = get_waveform_cache_db_path()
-    if cache_path is None or not cache_path.exists():
+    if cache_path is None or not _cache_file_exists(cache_path):
         return []
     conn = _get_cache_connection(cache_path)
     now_ns = _utc_to_ns(UTCDateTime())
@@ -737,7 +804,7 @@ def list_prefetch_claims():
 def run_wal_checkpoint(mode='passive'):
     """Run WAL checkpoint to keep the WAL file bounded."""
     cache_path = get_waveform_cache_db_path()
-    if cache_path is None or not cache_path.exists():
+    if cache_path is None or not _cache_file_exists(cache_path):
         return
     conn = _get_cache_connection(cache_path)
     conn.execute(f'PRAGMA wal_checkpoint({mode})')
@@ -784,7 +851,7 @@ def has_exhausted_failure(evid, trace_id):
     returns False so that callers may retry.
     """
     cache_path = get_waveform_cache_db_path()
-    if cache_path is None or not cache_path.exists():
+    if cache_path is None or not _cache_file_exists(cache_path):
         return False
     conn = _get_cache_connection(cache_path)
     current_max_retries, _ = _failure_limits()
@@ -808,7 +875,7 @@ def has_exhausted_failure(evid, trace_id):
 def should_skip_waveform_download(evid, trace_id, starttime, endtime):
     """Return (skip, reason) from persistent failure cache."""
     cache_path = get_waveform_cache_db_path()
-    if cache_path is None or not cache_path.exists():
+    if cache_path is None or not _cache_file_exists(cache_path):
         return False, ''
     key = _cache_key(evid, trace_id, starttime, endtime)
     req_start_ns = key[2]
@@ -933,7 +1000,7 @@ def register_waveform_failure(evid, trace_id, starttime, endtime, error):
 def clear_waveform_failure(evid, trace_id, starttime, endtime):
     """Remove waveform failure state for one cache key."""
     cache_path = get_waveform_cache_db_path()
-    if cache_path is None or not cache_path.exists():
+    if cache_path is None or not _cache_file_exists(cache_path):
         return
     key = _cache_key(evid, trace_id, starttime, endtime)
     conn = _get_cache_connection(cache_path)
@@ -972,7 +1039,7 @@ def read_waveform_cache_summary(integrity=False):
         'claim_expired_rows': 0,
         'claim_owners': [],
     }
-    if cache_path is None or not cache_path.exists():
+    if cache_path is None or not _cache_file_exists(cache_path):
         return summary
     summary['exists'] = True
     summary['file_size_bytes'] = cache_path.stat().st_size
@@ -1087,7 +1154,7 @@ def list_waveform_cache_rows(
 ):
     """Return waveform cache rows formatted as file-like entries."""
     cache_path = get_waveform_cache_db_path()
-    if cache_path is None or not cache_path.exists():
+    if cache_path is None or not _cache_file_exists(cache_path):
         return []
     conn = _get_cache_connection(cache_path)
     clauses = []
@@ -1148,7 +1215,7 @@ def reset_waveform_failures(
 ):
     """Reset failure-cache rows and return number of affected rows."""
     cache_path = get_waveform_cache_db_path()
-    if cache_path is None or not cache_path.exists():
+    if cache_path is None or not _cache_file_exists(cache_path):
         return 0
     clauses = []
     params = []

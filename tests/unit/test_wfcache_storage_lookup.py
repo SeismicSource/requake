@@ -13,6 +13,8 @@ Unit tests for waveform-cache lookup behavior.
 import tempfile
 import unittest
 from argparse import Namespace
+from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 from obspy import Trace, UTCDateTime
@@ -20,6 +22,7 @@ from obspy import Trace, UTCDateTime
 from requake.config import config
 from requake.wfcache import storage as storage_mod
 from requake.wfcache.storage import (
+    get_waveform_cache_db_path,
     read_waveform_from_cache,
     register_waveform_failure,
     should_skip_waveform_download,
@@ -49,6 +52,7 @@ class TestWaveformCacheStorageLookup(unittest.TestCase):
         self.config_keys = (
             'args',
             'catalog_waveform_disk_cache_enabled',
+            'catalog_waveform_disk_cache_path',
             'catalog_waveform_cache_failure_max_retries',
             'catalog_waveform_cache_failure_backoff_s',
         )
@@ -97,6 +101,58 @@ class TestWaveformCacheStorageLookup(unittest.TestCase):
                 places=6,
             )
             self.assertEqual(cut_trace.stats.npts, 6)
+
+    def test_cache_path_is_resolved_once(self):
+        """Repeated lookups must not repeat the OUTDIR mkdir."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            config['catalog_waveform_disk_cache_enabled'] = True
+            config['args'] = Namespace(outdir=tmpdir)
+            calls = []
+            real_mkdir = Path.mkdir
+
+            def counting_mkdir(path, *args, **kwargs):
+                calls.append(path)
+                return real_mkdir(path, *args, **kwargs)
+
+            with patch.object(Path, 'mkdir', counting_mkdir):
+                paths = [get_waveform_cache_db_path() for _ in range(5)]
+            path = paths[0]
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(path.name, 'waveform_cache.sqlite')
+
+    def test_cache_file_existence_is_memoized(self):
+        """A missing cache file must be reported once, then refreshed."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            config['catalog_waveform_disk_cache_enabled'] = True
+            config['args'] = Namespace(outdir=tmpdir)
+            path = get_waveform_cache_db_path()
+            self.assertFalse(storage_mod._cache_file_exists(path))
+            start = UTCDateTime('2020-01-01T00:00:00')
+            # A read on a missing cache must not create the file.
+            self.assertIsNone(
+                read_waveform_from_cache('ev1', 'IV.ATFO..HHZ', start, start)
+            )
+            self.assertFalse(storage_mod._cache_file_exists(path))
+            write_waveform_to_cache(
+                'ev1', 'IV.ATFO..HHZ', start, start + 10,
+                _build_trace(start),
+            )
+            self.assertTrue(storage_mod._cache_file_exists(path))
+
+    def test_explicit_cache_path_overrides_outdir(self):
+        """An explicit cache path must win over the OUTDIR default."""
+        with tempfile.TemporaryDirectory() as tmpdir, \
+                tempfile.TemporaryDirectory() as cachedir:
+            config['catalog_waveform_disk_cache_enabled'] = True
+            explicit = Path(cachedir) / 'nested' / 'cache.sqlite'
+            config['catalog_waveform_disk_cache_path'] = str(explicit)
+            config['args'] = Namespace(outdir=tmpdir)
+            path = get_waveform_cache_db_path()
+            self.assertEqual(path, explicit)
+            self.assertTrue(path.parent.is_dir())
+            self.assertFalse(
+                (Path(tmpdir) / 'waveform_cache.sqlite').exists()
+            )
 
     def test_failure_skip_via_covering_window(self):
         """Negative cache should skip via covering windows as well."""
