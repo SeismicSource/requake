@@ -104,6 +104,11 @@ class _ParallelCacheStatsCollector:
     def __init__(self):
         """Initialize the per-worker cache-stats registry."""
         self._stats_by_pid = {}
+        self._pool_pids = set()
+
+    def start_pool(self):
+        """Mark the start of a fresh worker pool."""
+        self._pool_pids = set()
 
     def update_from_result(self, result):
         """Store the latest cache-stats snapshot for a worker."""
@@ -112,6 +117,7 @@ class _ParallelCacheStatsCollector:
         if worker_pid is None or stats is None:
             return
         self._stats_by_pid[worker_pid] = stats
+        self._pool_pids.add(worker_pid)
 
     def get_cache_stats(self):
         """Return merged cache stats across all workers."""
@@ -133,6 +139,16 @@ class _ParallelCacheStatsCollector:
         for stats in self._stats_by_pid.values():
             for key in totals:
                 totals[key] += int(stats.get(key, 0))
+        # Counters accumulate over the whole run, but the cache sizes
+        # describe the workers that are alive now: workers of recycled
+        # pools are gone, and adding up all of them reported a cache
+        # size that no process ever had.
+        for key in ('trace_cache_size', 'max_trace_cache_size'):
+            totals[key] = sum(
+                int(self._stats_by_pid[pid].get(key, 0))
+                for pid in self._pool_pids
+                if pid in self._stats_by_pid
+            )
         trace_lookups = (
             totals['trace_cache_hits'] + totals['trace_cache_misses']
         )
@@ -730,6 +746,7 @@ def _process_valid_pair_indices_parallel(
 
     while not done:
         chunk += 1
+        cache_stats.start_pool()
         chunk_batch, done = _process_pair_chunk(
             pair_iter,
             WORKER_RECYCLE_CHUNK_SIZE,
