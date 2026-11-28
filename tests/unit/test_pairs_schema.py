@@ -24,6 +24,8 @@ from requake.catalog import RequakeEvent
 from requake.database.catalog import write_catalog
 from requake.database.catalogs import create_catalog
 from requake.database.db import get_db_path
+from requake.database import pairs as pairs_module
+from requake.database.pairs import close_pair_write_connection
 from requake.database.pairs import write_pair_records as write_pairs
 from requake.database.pairs import read_event_key_rows
 from requake.database.scans import create_scan
@@ -148,6 +150,31 @@ class TestPairsSchema(unittest.TestCase):
         )
         self.assertAlmostEqual(pairs[0].lag_sec, expected_lag_sec)
         self.assertEqual(pairs[0].cc_max, pairs_data[0].cc_max)
+
+    def test_write_connection_is_reused_across_batches(self):
+        """Batches must share one connection, opened in WAL/NORMAL mode."""
+        pairs_data = self._get_synthetic_pairs_data(2)
+
+        with self._patch_runtime_config():
+            scan_id = self._seed_scan_for_pairs(pairs_data)
+            write_pairs(pairs_data, scan_id, append=False)
+            first_conn = pairs_module._PAIR_WRITE_CONN
+            self.assertIsNotNone(first_conn)
+            write_pairs(pairs_data[1:], scan_id, append=True)
+            self.assertIs(pairs_module._PAIR_WRITE_CONN, first_conn)
+            self.assertEqual(
+                first_conn.execute('PRAGMA synchronous').fetchone()[0],
+                1,
+            )
+            self.assertEqual(
+                first_conn.execute('PRAGMA journal_mode').fetchone()[0],
+                'wal',
+            )
+            close_pair_write_connection()
+            self.assertIsNone(pairs_module._PAIR_WRITE_CONN)
+            pairs = list(read_pairs_from_db())
+
+        self.assertEqual(len(pairs), 2)
 
     def test_pairs_row_types(self):
         """

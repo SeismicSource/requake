@@ -25,7 +25,11 @@ from ..config import (
     wait_for_sigint_pause,
 )
 from ..config.utils import log_once
-from ..database.pairs import PairRecord, write_pair_records
+from ..database.pairs import (
+    PairRecord,
+    close_pair_write_connection,
+    write_pair_records,
+)
 from ..waveforms import (
     MetadataMismatchError,
     NoMetadataError,
@@ -606,6 +610,10 @@ def _process_pair_chunk(
     _handle_done_futures.chunk_start = total_analyzed[0]
     _handle_done_futures._chunk_size = chunk_size
     batch_of_pairs = []
+    # The writers of this process must not hold an open SQLite handle
+    # across fork(): the pool workers inherit it.  The next batch of
+    # pairs reopens the connection.
+    close_pair_write_connection()
     t_pool_create = time.monotonic()
     with ProcessPoolExecutor(
         max_workers=nprocs,

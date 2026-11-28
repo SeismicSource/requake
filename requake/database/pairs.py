@@ -9,16 +9,25 @@ SQLite-backed event pair persistence.
     GNU General Public License v3.0 or later
     (https://www.gnu.org/licenses/gpl-3.0-standalone.html)
 """
+import atexit
 import logging
 import math
+import os
 import sqlite3
+from contextlib import suppress
 from typing import NamedTuple
 from obspy import UTCDateTime
 from .db import (
+    ABORT_CHECK_INTERVAL,
     DatabaseCorruptError,
+    _abort_check,
+    _configure_connection,
+    check_db_exists,
+    check_db_version,
     display_db_path,
     execute_with_retry,
     get_db_connection,
+    initialize_database,
 )
 from .scans import (
     SCANS_SCHEMA_STATEMENTS,
@@ -39,6 +48,65 @@ EVENT_PAIRS_TABLE = 'event_pairs'
 EVENT_KEYS_TABLE = 'event_keys'
 TRACE_KEYS_TABLE = 'trace_keys'
 MISSING_EVENT_PAIRS_TABLE = f'no such table: {EVENT_PAIRS_TABLE}'
+
+# Process-local connection used by write_pair_records().  Reopening the
+# database for every batch of rows costs a schema check and a WAL
+# checkpoint on close, which dominates the runtime of a long scan on a
+# network filesystem, so the connection is kept open until the database
+# path changes or close_pair_write_connection() is called.
+_PAIR_WRITE_CONN = None
+_PAIR_WRITE_CONN_PATH = None
+_PAIR_WRITE_CONN_PID = None
+
+
+def close_pair_write_connection():
+    """Close the process-local event-pairs write connection, if any."""
+    global _PAIR_WRITE_CONN  # pylint: disable=global-statement
+    global _PAIR_WRITE_CONN_PATH  # pylint: disable=global-statement
+    global _PAIR_WRITE_CONN_PID  # pylint: disable=global-statement
+    conn = _PAIR_WRITE_CONN
+    _PAIR_WRITE_CONN = None
+    _PAIR_WRITE_CONN_PATH = None
+    _PAIR_WRITE_CONN_PID = None
+    if conn is not None:
+        with suppress(sqlite3.Error):
+            conn.close()
+
+
+atexit.register(close_pair_write_connection)
+
+
+def _get_pair_write_connection():
+    """Return the process-local connection used to write event pairs."""
+    global _PAIR_WRITE_CONN  # pylint: disable=global-statement
+    global _PAIR_WRITE_CONN_PATH  # pylint: disable=global-statement
+    global _PAIR_WRITE_CONN_PID  # pylint: disable=global-statement
+    db_path = check_db_exists(initdb=True)
+    current_pid = os.getpid()
+    if (
+        _PAIR_WRITE_CONN is not None
+        and _PAIR_WRITE_CONN_PATH == db_path
+        and _PAIR_WRITE_CONN_PID == current_pid
+    ):
+        return _PAIR_WRITE_CONN
+    close_pair_write_connection()
+    conn = sqlite3.connect(db_path)
+    _configure_connection(conn)
+    conn.row_factory = sqlite3.Row
+    # In WAL mode synchronous=NORMAL survives an application crash and
+    # only risks the last transactions on a power loss, which a scan can
+    # recompute with --resume; it avoids an fsync on every batch.
+    conn.execute('PRAGMA synchronous = NORMAL')
+    conn.set_progress_handler(_abort_check, ABORT_CHECK_INTERVAL)
+    cursor = conn.cursor()
+    initialize_database(cursor)
+    check_db_version(cursor)
+    _ensure_pairs_table(cursor)
+    conn.commit()
+    _PAIR_WRITE_CONN = conn
+    _PAIR_WRITE_CONN_PATH = db_path
+    _PAIR_WRITE_CONN_PID = current_pid
+    return conn
 
 
 class PairsTableNotFoundError(LookupError):
@@ -397,13 +465,17 @@ def write_pair_records(pairs, scan_id, append=True):
     :type scan_id: int
     :param append: if False, clear the existing pairs of this scan
     :type append: bool
+
+    The connection is kept open between calls: opening it costs a
+    schema check and a journal checkpoint on close, which on a network
+    filesystem is far more expensive than writing the rows themselves.
+    Call :func:`close_pair_write_connection` before forking.
     """
     pairs = list(pairs)
     scan_id = int(scan_id)
-    conn = get_db_connection(initdb=True)
+    conn = _get_pair_write_connection()
     try:
         cursor = conn.cursor()
-        _ensure_pairs_table(cursor)
         if not append:
             for table, label in (
                 (EVENT_PAIRS_TABLE, 'event pairs'),
@@ -442,11 +514,11 @@ def write_pair_records(pairs, scan_id, append=True):
             )
         conn.commit()
     except sqlite3.OperationalError as err:
+        with suppress(sqlite3.Error):
+            conn.rollback()
         if _is_incompatible_pairs_schema_error(err):
             raise PairsSchemaError(_incompatible_schema_message()) from err
         raise
-    finally:
-        conn.close()
 
 
 def mark_duplicate_pairs_invalid(scan_id):
