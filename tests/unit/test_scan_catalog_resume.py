@@ -11,6 +11,7 @@ Unit tests for scan_catalog restart/continue controls.
 """
 
 import sys
+import itertools
 import logging
 import unittest
 import importlib
@@ -20,7 +21,10 @@ import numpy as np
 
 from requake.cli import parse_arguments
 from requake.scan.scan_catalog import _process_pairs
-from requake.scan.scan_catalog_pairs import load_existing_pair_ids
+from requake.scan.scan_catalog_pairs import (
+    load_existing_pair_ids,
+    mask_existing_pair_indices,
+)
 from requake.scan.scan_catalog_helpers import (
     init_progress_bar,
     log_pair_processing_report,
@@ -735,6 +739,60 @@ class TestScanCatalogResume(unittest.TestCase):
         self.assertEqual(stats['disk_cache_hits'], 17)
         self.assertEqual(stats['disk_cache_misses'], 4)
         self.assertAlmostEqual(stats['trace_cache_hit_rate'], 40 / 55)
+
+
+class TestMaskExistingPairs(unittest.TestCase):
+    """Validate in-place masking of already processed pairs."""
+
+    @staticmethod
+    def _reference(pairs, remove, nevents):
+        return np.array(
+            [
+                p for p in pairs
+                if int(p[0]) * nevents + int(p[1]) not in remove
+            ],
+            dtype=np.int32,
+        )
+
+    @staticmethod
+    def _random_pairs(npairs, nevents):
+        rng = np.random.default_rng(0)
+        combos = list(itertools.combinations(range(nevents), 2))
+        chosen = rng.choice(len(combos), npairs, replace=False)
+        return np.array([combos[i] for i in chosen], dtype=np.int32)
+
+    def test_mask_matches_reference_and_reuses_buffer(self):
+        """Masking must compact in place, without a second copy."""
+        nevents = 40
+        pairs = self._random_pairs(500, nevents)
+        remove = {int(i) * nevents + int(j) for i, j in pairs[100:200]}
+        expected = self._reference(pairs, remove, nevents)
+        filtered, skipped = mask_existing_pair_indices(
+            pairs, remove, nevents
+        )
+        self.assertEqual(skipped, 100)
+        np.testing.assert_array_equal(filtered, expected)
+        self.assertTrue(np.shares_memory(filtered, pairs))
+
+    def test_mask_across_chunk_boundaries(self):
+        """Chunked masking must give the same result as one pass."""
+        nevents = 60
+        pairs = self._random_pairs(500, nevents)
+        remove = {int(i) * nevents + int(j) for i, j in pairs[::7]}
+        expected = self._reference(pairs, remove, nevents)
+        with patch.object(PAIRS_MODULE, '_MASK_CHUNK_PAIRS', 7):
+            filtered, skipped = mask_existing_pair_indices(
+                pairs, remove, nevents
+            )
+        self.assertEqual(skipped, len(remove))
+        np.testing.assert_array_equal(filtered, expected)
+
+    def test_no_existing_pairs_keeps_input(self):
+        """Without stored pairs, the input array is returned unchanged."""
+        pairs = np.zeros((3, 2), dtype=np.int32)
+        filtered, skipped = mask_existing_pair_indices(pairs, set(), 10)
+        self.assertIs(filtered, pairs)
+        self.assertEqual(skipped, 0)
 
 
 if __name__ == '__main__':

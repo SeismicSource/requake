@@ -204,9 +204,30 @@ def _read_existing_pair_ids(catalog, scan_id):
     return read_packed_pair_ids(scan_id, _db_id_to_idx, nevents)
 
 
+# Pairs compared to the stored IDs at a time when resuming a scan.
+_MASK_CHUNK_PAIRS = 4_000_000
+
+
+def _pack_pair_ids(pair_indices, nevents_u64):
+    """Pack index pairs into canonical ``uint64`` IDs."""
+    return (
+        pair_indices[:, 0].astype(np.uint64) * nevents_u64
+        + pair_indices[:, 1].astype(np.uint64)
+    )
+
+
 def mask_existing_pair_indices(valid_pair_idx, existing_pair_ids, nevents):
-    """Drop candidate pairs already present in storage."""
-    if not existing_pair_ids or len(valid_pair_idx) == 0:
+    """
+    Drop candidate pairs already present in storage.
+
+    The candidate array is compacted in place and a view of its first
+    rows is returned, so that masking a multi-billion-pair array does
+    not need a second copy of it.  The membership test runs in chunks
+    against a sorted array of existing IDs, because ``np.isin`` would
+    allocate several copies of the candidate IDs.
+    """
+    npairs = len(valid_pair_idx)
+    if not existing_pair_ids or npairs == 0:
         return valid_pair_idx, 0
     t_mask_start = time.monotonic()
     logger.info(
@@ -219,13 +240,21 @@ def mask_existing_pair_indices(valid_pair_idx, existing_pair_ids, nevents):
         dtype=np.uint64,
         count=len(existing_pair_ids),
     )
-    candidate_ids = (
-        valid_pair_idx[:, 0].astype(np.uint64) * nevents_u64
-        + valid_pair_idx[:, 1].astype(np.uint64)
-    )
-    keep = ~np.isin(candidate_ids, existing_ids)
-    skipped = int((~keep).sum())
-    filtered = valid_pair_idx[keep]
+    existing_ids.sort()
+    last_pos = len(existing_ids) - 1
+    write = 0
+    for start in range(0, npairs, _MASK_CHUNK_PAIRS):
+        chunk = valid_pair_idx[start:start + _MASK_CHUNK_PAIRS]
+        ids = _pack_pair_ids(chunk, nevents_u64)
+        pos = np.searchsorted(existing_ids, ids)
+        np.minimum(pos, last_pos, out=pos)
+        kept = chunk[existing_ids[pos] != ids]
+        n_kept = len(kept)
+        if n_kept:
+            valid_pair_idx[write:write + n_kept] = kept
+            write += n_kept
+    skipped = npairs - write
+    filtered = valid_pair_idx[:write]
     mask_dt = time.monotonic() - t_mask_start
     logger.info(
         f'[rq:pairs] Existing-pair masking completed in {mask_dt:.1f}s'
