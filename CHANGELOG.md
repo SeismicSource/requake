@@ -23,6 +23,9 @@ Copyright (c) 2021-2026 Claudio Satriano <satriano@ipgp.fr>
 - A waveform fetch costs fewer statements in the cache: the prefetch
   offsets are memoized, and the failure state of an event is reused for
   a minute instead of being queried four times per pair.
+- ``scan catalog`` can copy the waveform cache into a node-local
+  directory (``catalog_waveform_disk_cache_stage_dir``), merge back the
+  rows it writes and remove the copy.
 - ``wfcache prefetch`` can now run as several instances on the same
   output directory: each instance claims the windows it downloads, so
   no window is downloaded twice.

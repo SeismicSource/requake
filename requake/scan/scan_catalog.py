@@ -38,6 +38,7 @@ from ..database.scans import (
 from ..catalog import fix_non_locatable_events, read_stored_catalog
 from ..database.pairs import write_pair_records
 from ..database.trace_metadata import store_trace_metadata_from_inventory
+from ..wfcache import merge_staged_cache, stage_cache_for_scan
 from ..waveforms import (
     load_inventory,
     NoMetadataError, MetadataMismatchError,
@@ -323,6 +324,7 @@ def scan_catalog():
     npairs = None
     skipped_npairs = None
     status = SCAN_STATUS_FAILED
+    staging = stage_cache_for_scan()
     try:
         npairs, skipped_npairs = _process_pairs(
             catalog,
@@ -347,6 +349,9 @@ def scan_catalog():
                 npairs_analyzed=npairs,
                 status=status,
             )
+        if staging is not None:
+            with contextlib.suppress(Exception):
+                merge_staged_cache(staging)
     logger.info(f'[rq:scan] Processed {npairs:n} event pairs')
     logger.info(
         f'[rq:scan] Done! Scan {scan_id} written to: {display_db_path()}'

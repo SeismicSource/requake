@@ -16,6 +16,10 @@ from .commands import (  # noqa
     wfcache_print,
     wfcache_reset_failures,
 )
+from .staging import (  # noqa
+    merge_staged_cache,
+    stage_cache_for_scan,
+)
 from .storage import (  # noqa
     abort_cache_write_batch,
     begin_cache_write_batch,
@@ -33,6 +37,7 @@ from .storage import (  # noqa
     read_waveform_cache_summary,
     read_waveform_from_cache,
     register_waveform_failure,
+    reset_waveform_cache_path,
     release_all_prefetch_claims,
     release_prefetch_claim,
     renew_prefetch_claim,

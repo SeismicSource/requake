@@ -29,26 +29,29 @@ Cache location
 
 By default the cache is the file ``waveform_cache.sqlite`` in the
 output directory.  Set ``catalog_waveform_disk_cache_path`` to keep it
-elsewhere — typically on a node-local filesystem of a cluster, because
-a scan reads the cache one window at a time, at random, and every read
-pays the latency of the filesystem that holds it.  On a shared
-filesystem the read lock that SQLite takes for each statement dominates
-that latency: on the IPGP S-CAPAD cluster a single window read took
-20-30 ms from the shared scratch, against 1.3 ms from a local copy and
-0.05 ms from a read-only copy opened on the same shared filesystem.
+elsewhere — typically on a shared filesystem, where the ``wfcache``
+subcommands and every scan find it.
 
-All ``requake wfcache`` subcommands and the scan read the same setting,
-so a prefetch run and a scan must agree on it.  On a cluster, populate
-the shared cache with ``wfcache prefetch``, copy the file to the
-node-local path at the start of the job, and point the scan at the
-copy.
+A scan reads the cache one window at a time, at random, and on a
+shared filesystem the read lock that SQLite takes for each statement
+dominates that latency: on the IPGP S-CAPAD cluster a single window
+read took 20–30 ms from the shared scratch, against 1.3 ms from a
+local copy.
+
+Set ``catalog_waveform_disk_cache_stage_dir`` to a node-local directory
+— ``/dev/shm`` on a Linux cluster — and ``requake scan catalog`` copies
+the cache there before it starts and reads the copy.  At the end of the
+run the windows and failures written during the scan are merged back
+into the cache, and the copy is removed.  The merge only copies the
+rows created during the run, so it stays cheap however large the cache
+is.
 
 .. note::
 
-   Windows fetched during a scan are written to the cache that is in
-   use, so they land in the local copy and not in the shared one.  A
-   prefetch run that covers the catalog leaves nothing to fetch, and
-   the local copy stays read-only.
+   The staging directory must have room for the cache, and the copy is
+   made once per scan: a cache of a few gigabytes takes a few seconds.
+   If the copy fails, for example because the directory is too small,
+   the scan warns and reads the shared cache directly.
 
 
 prefetch

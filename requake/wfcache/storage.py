@@ -234,6 +234,25 @@ def get_waveform_cache_db_path():
     return _CACHE_PATH
 
 
+def reset_waveform_cache_path():
+    """
+    Forget the memoized cache path and close the cached connection.
+
+    Call this after changing ``catalog_waveform_disk_cache_path`` at
+    run time, for instance when a scan stages the cache on node-local
+    storage.
+    """
+    global _CACHE_PATH  # pylint: disable=global-statement
+    global _CACHE_PATH_KEY  # pylint: disable=global-statement
+    global _CACHE_FILE_EXISTS  # pylint: disable=global-statement
+    global _CACHE_META_MEMO  # pylint: disable=global-statement
+    _close_cached_connection()
+    _CACHE_PATH = None
+    _CACHE_PATH_KEY = None
+    _CACHE_FILE_EXISTS = None
+    _CACHE_META_MEMO = {}
+
+
 def _cache_file_exists(cache_path):
     """
     Return whether the cache database file exists.
