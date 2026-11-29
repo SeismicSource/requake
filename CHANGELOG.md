@@ -41,6 +41,10 @@ Copyright (c) 2021-2026 Claudio Satriano <satriano@ipgp.fr>
   for every pair: a worker keeps the filtered traces of the events it
   sees and reuses them, which nearly halves the time spent per pair.
   Serial scans use the same cache.
+- A scan writes its pairs in transactions of 5,000 rows instead of 100,
+  and lets the write-ahead log grow to 32 MB before checkpointing it:
+  on a network filesystem a checkpoint is what makes a commit slow, and
+  a large scan was paying for one every few hundred pairs.
 - A catalog scan writes its event-pair list to
   ``OUTDIR/scan_<id>_pairs`` and saves the position it reached, so
   ``--resume`` no longer rebuilds the list nor scans the pair table to

@@ -804,8 +804,10 @@ class TestScanCatalogResume(unittest.TestCase):
 
     def test_parallel_path_flushes_batches_at_threshold(self):
         """Parallel path should flush parent batches at the fixed threshold."""
-        valid_pair_idx = np.array([[idx, idx + 1] for idx in range(105)])
-        catalog = [_DummyEvent(f'ev_{idx}') for idx in range(106)]
+        npairs = WORKERS_MODULE.PAIR_WRITE_BATCH_ROWS + 200
+        valid_pair_idx = np.array(
+            [[idx, idx + 1] for idx in range(npairs)])
+        catalog = [_DummyEvent(f'ev_{idx}') for idx in range(npairs + 1)]
         state = {
             'scan_id': 1,
             'nprocs': 2,
@@ -874,8 +876,9 @@ class TestScanCatalogResume(unittest.TestCase):
                 show_pbar=False,
                 pbar=None,
             )
-        self.assertEqual(flush_lengths[0], 100)
-        self.assertEqual(flush_lengths[-1], 5)
+        self.assertEqual(
+            flush_lengths[0], WORKERS_MODULE.PAIR_WRITE_BATCH_ROWS)
+        self.assertEqual(flush_lengths[-1], 200)
 
     def test_silence_worker_console_logging(self):
         """Worker logging setup should remove visible root handlers."""

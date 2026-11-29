@@ -97,6 +97,11 @@ def _get_pair_write_connection():
     # only risks the last transactions on a power loss, which a scan can
     # recompute with --resume; it avoids an fsync on every batch.
     conn.execute('PRAGMA synchronous = NORMAL')
+    # A checkpoint copies pages from the write-ahead log back into the
+    # database, and on a network filesystem that copy is expensive: do
+    # it every 32 MB instead of every 4, so a scan pays it once every
+    # few thousand pairs instead of every few hundred.
+    conn.execute(f'PRAGMA wal_autocheckpoint = {WAL_AUTOCHECKPOINT_PAGES}')
     conn.set_progress_handler(_abort_check, ABORT_CHECK_INTERVAL)
     cursor = conn.cursor()
     initialize_database(cursor)
@@ -111,6 +116,11 @@ def _get_pair_write_connection():
 
 class PairsTableNotFoundError(LookupError):
     """Raised when the event pairs table is missing from the database."""
+
+
+# Pages of write-ahead log written before SQLite checkpoints them back
+# into the database (32 MB, with the default 4 KiB pages).
+WAL_AUTOCHECKPOINT_PAGES = 8_000
 
 
 class PairRecord(NamedTuple):

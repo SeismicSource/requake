@@ -78,6 +78,11 @@ MIN_PAIRS_PER_TASK = 1_000
 BLOCKS_PER_WORKER = 4
 # How often the pair cursor is written to disk.
 CURSOR_PERSIST_INTERVAL = 30.0
+# Rows written per database transaction.  A commit costs a round trip to
+# the filesystem and may trigger a checkpoint, so a scan writes its pairs
+# in thousands, not hundreds: on a network filesystem that is the
+# difference between a batch every millisecond and a batch every minute.
+PAIR_WRITE_BATCH_ROWS = 5_000
 # The filtered traces are a second copy of the worker cache, and the
 # pair list of a large scan leaves little room: cap it at a fixed
 # number of traces (about 40 MiB in single precision each thousand).
@@ -641,7 +646,7 @@ def _result_to_pair_record(catalog, result):
 
 def _flush_pair_batch_if_needed(batch_of_pairs, scan_id):
     """Flush pair batch when it reaches the configured chunk size."""
-    if len(batch_of_pairs) >= 100:
+    if len(batch_of_pairs) >= PAIR_WRITE_BATCH_ROWS:
         t_start = time.monotonic()
         write_pair_records(batch_of_pairs, scan_id, append=True)
         dt = time.monotonic() - t_start
