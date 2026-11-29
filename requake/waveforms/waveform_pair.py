@@ -58,6 +58,12 @@ class WaveformPair:
             int(getattr(config, 'catalog_waveform_cache_size', 5000)),
             2,
         )
+        # Single-precision traces halve the memory of the cache: a
+        # worker holds thousands of them, and cross-correlation gains
+        # nothing from float64 seismic data.  Callers that want the
+        # waveforms as they are (plots, template building) keep the
+        # default.
+        self.single_precision_cache = False
         self.skipped_evids_traceids = set()
         self.tr_cache = OrderedDict()
         self.trace_id_attempts = defaultdict(list)
@@ -85,6 +91,8 @@ class WaveformPair:
 
     def _cache_put(self, cache_key, tr):
         """Store trace in LRU cache and evict oldest if needed."""
+        if self.single_precision_cache:
+            tr.data = tr.data.astype('float32', copy=False)
         self.tr_cache[cache_key] = tr
         self.tr_cache.move_to_end(cache_key)
         if len(self.tr_cache) > self.max_trace_cache_size:

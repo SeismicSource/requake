@@ -41,6 +41,11 @@ Copyright (c) 2021-2026 Claudio Satriano <satriano@ipgp.fr>
   for every pair: a worker keeps the filtered traces of the events it
   sees and reuses them, which nearly halves the time spent per pair.
   Serial scans use the same cache.
+- Scan workers keep their cached traces in single precision, halving
+  the memory of the waveform cache without changing the results.
+- The scan warns when ``catalog_waveform_cache_size_parallel`` cannot
+  hold the pairs that share their first event: such a cache evicts the
+  waveform it is about to reuse and answers only half of the lookups.
 - A forking worker pool inherits the catalog from the parent instead of
   receiving a copy, which on a large catalog cost minutes of startup and
   gigabytes of memory per worker.

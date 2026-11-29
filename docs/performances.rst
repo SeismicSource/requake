@@ -145,13 +145,17 @@ second one is almost always a miss: the in-memory cache answers about
 half of the lookups whatever its size.  The spatial order above makes
 consecutive pairs share their waveforms, so each worker keeps a
 neighbourhood of events in its cache.  Size
-``catalog_waveform_cache_size_parallel`` to hold a few times the
+``catalog_waveform_cache_size_parallel`` to slightly more than the
 average number of pairs per event, which the scan prints as
-``avg consecutive pairs per first event``.  Consecutive pairs share a
-cache only if they reach the same worker, so the scan gives each worker
-a contiguous block of about 200,000 pairs instead of single pairs.
-Handed out one pair at a time, every worker would see a random
-``1/nprocs`` slice of each neighbourhood and miss on most of it.
+``avg consecutive pairs per first event``: the pairs of an event are
+processed together, so a cache that cannot hold a whole neighbourhood
+evicts the waveform it is about to reuse, and the hit rate falls back to
+about one half.  The scan warns when the setting is too small and tells
+you the value to use.  Consecutive pairs share a cache only if they
+reach the same worker, so the scan gives each worker a contiguous block
+of about 100,000 pairs instead of single pairs; handed out one pair at a
+time, every worker would see a random ``1/nprocs`` slice of each
+neighbourhood and miss on most of it.
 
 *Workers.*  Each worker holds its own copy of the traces it caches, and
 a filtered copy of the traces it cross-correlates, so the worker count,

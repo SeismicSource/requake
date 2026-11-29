@@ -495,6 +495,26 @@ class TestScanCatalogResume(unittest.TestCase):
             WORKERS_MODULE._RESULT_OK, 1, 2,
         ))
 
+    def test_warns_when_the_cache_cannot_hold_a_group(self):
+        """A cache smaller than a group of pairs must be reported."""
+        with patch.object(
+            PAIRS_MODULE, 'average_group_size', return_value=20_000.0,
+        ), patch.object(WORKERS_MODULE.logger, 'warning') as warning:
+            WORKERS_MODULE._warn_if_cache_cannot_hold_a_group(20_000, 128)
+        self.assertEqual(warning.call_count, 1)
+        message = warning.call_args.args[0]
+        self.assertIn('20,000 pairs that share their first event', message)
+        self.assertIn('catalog_waveform_cache_size_parallel to 25,001',
+                      message)
+
+    def test_does_not_warn_when_the_cache_holds_a_group(self):
+        """A cache larger than a group of pairs is fine."""
+        with patch.object(
+            PAIRS_MODULE, 'average_group_size', return_value=20_000.0,
+        ), patch.object(WORKERS_MODULE.logger, 'warning') as warning:
+            WORKERS_MODULE._warn_if_cache_cannot_hold_a_group(30_000, 128)
+        warning.assert_not_called()
+
     def test_catalog_is_inherited_by_a_forking_pool(self):
         """A forking pool inherits the catalog instead of copying it."""
         catalog = [_DummyEvent('ev1')]

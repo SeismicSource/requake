@@ -292,6 +292,7 @@ def _worker_initializer(cfg_dict, worker_cache_size, catalog=None):
     if catalog is not None:
         _WORKER_CATALOG = catalog
     _WORKER_WAVEFORM_PAIR = WaveformPair()
+    _WORKER_WAVEFORM_PAIR.single_precision_cache = True
     _WORKER_DIAGNOSTICS = ParallelWorkerDiagnostics()
     _WORKER_PROCESSED = _ProcessedTraceCache(worker_cache_size)
     parallel_log_sqlite_info()
@@ -508,6 +509,36 @@ def _iter_pair_blocks(pair_indices, block_size=PAIRS_PER_TASK):
     """Yield contiguous blocks of pair indices of at most block_size."""
     for start in range(0, len(pair_indices), block_size):
         yield pair_indices[start:start + block_size]
+
+
+def _warn_if_cache_cannot_hold_a_group(worker_cache_size, nprocs):
+    """
+    Warn when a worker cache is smaller than one group of pairs.
+
+    The pairs of an event are processed together, so a worker needs the
+    whole neighbourhood in its cache to find the second waveform of a
+    pair there.  A cache that only holds part of it evicts the entries
+    it will need next, and the hit rate collapses.
+    """
+    from .scan_catalog_pairs import average_group_size
+    avg_group = average_group_size()
+    if avg_group <= 0 or worker_cache_size <= 0:
+        return
+    needed = int(avg_group * 1.25) + 1
+    if worker_cache_size >= needed:
+        return
+    # A cached trace is a float32 array of cc_trace_length seconds, of
+    # the order of 10 KiB for the usual sampling rates.
+    total_gb = needed * nprocs * 10 / 1024 ** 2
+    logger.warning(
+        f'[rq:cache] A worker cache of {worker_cache_size:n} traces is '
+        f'smaller than the {avg_group:,.0f} pairs that share their first '
+        'event, so the second waveform of a pair is evicted before it is '
+        'reused and the cache answers about half of the lookups. Set '
+        f'catalog_waveform_cache_size_parallel to {needed:n} '
+        f'(about {total_gb:.0f} GiB of worker memory with {nprocs:n} '
+        'workers).'
+    )
 
 
 def _max_pending_futures(nprocs):
@@ -905,6 +936,7 @@ def _process_valid_pair_indices_parallel(
     nprocs = state['nprocs']
     worker_cache_size = _effective_worker_cache_size(nprocs)
     block_size = _pairs_per_task(npairs, nprocs)
+    _warn_if_cache_cannot_hold_a_group(worker_cache_size, nprocs)
     logger.info(
         f'[rq:scan] Using parallel pair processing: '
         f'workers={nprocs:n}, worker_cache_size={worker_cache_size:n}, '

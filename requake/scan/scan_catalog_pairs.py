@@ -135,6 +135,16 @@ def build_valid_pair_indices(catalog):
     return pair_idx
 
 
+# Average number of pairs sharing their first event, filled in by
+# log_pair_grouping_stats() for the checks that follow.
+_AVG_GROUP_SIZE = {'pairs': 0.0}
+
+
+def average_group_size():
+    """Return the average number of pairs sharing their first event."""
+    return _AVG_GROUP_SIZE['pairs']
+
+
 def log_pair_grouping_stats(valid_pair_idx):
     """Log whether pairs are grouped by first event."""
     npairs = len(valid_pair_idx)
@@ -151,6 +161,7 @@ def log_pair_grouping_stats(valid_pair_idx):
     monotonic = bool(np.all(first[:-1] <= first[1:]))
     boundaries = np.flatnonzero(first[1:] != first[:-1]) + 1
     run_lengths = np.diff(np.concatenate(([0], boundaries, [npairs])))
+    _AVG_GROUP_SIZE['pairs'] = float(run_lengths.mean())
     logger.info(
         f'[rq:pairs] Pair grouping: '
         f'monotonic_first={monotonic}, '
