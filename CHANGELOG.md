@@ -77,6 +77,8 @@ Copyright (c) 2021-2026 Claudio Satriano <satriano@ipgp.fr>
 - The writer of a scan resolves the event ids once instead of twice per
   pair: it keeps the lookup tables in memory instead of running two
   statements per pair, which was the bulk of the time of a large scan.
+  It also gets a 256 MB page cache, which the default of 2 MB could not
+  hold even one batch of pairs.
 
 ## [0.8.5] - 2026-11-09
 
