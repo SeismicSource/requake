@@ -11,6 +11,7 @@ Functions for computing P and S arrivals.
 """
 import logging
 from functools import lru_cache
+from typing import NamedTuple
 from obspy.geodetics import gps2dist_azimuth, locations2degrees
 logger = logging.getLogger(__name__.rsplit('.', maxsplit=1)[-1])
 _model = None
@@ -18,6 +19,12 @@ _model = None
 # events over and over: every miss costs a depth correction of the
 # velocity model, which deep-copies it and can take tens of milliseconds.
 ARRIVALS_CACHE_MAX_SIZE = 20_000
+
+
+class _ArrivalTime(NamedTuple):
+    """The part of an arrival that the callers of get_arrivals() use."""
+
+    time: float
 
 
 def _get_model():
@@ -36,8 +43,9 @@ def get_arrivals(trace_lat, trace_lon, ev_lat, ev_lon, ev_depth):
     """
     Compute P and S arrivals for a given trace and event.
 
-    The result is memoized per geometry, since consecutive pairs of a
-    scan ask for the same events from the same trace.
+    Only the travel times are memoized: an arrival object drags along
+    the whole ray path, and a worker of a scan asks for the same
+    geometry over and over.
 
     :param trace_lat: trace latitude
     :param trace_lon: trace longitude
@@ -47,15 +55,16 @@ def get_arrivals(trace_lat, trace_lon, ev_lat, ev_lon, ev_depth):
     :return: P and S arrivals, distance (km), distance (deg)
     :rtype: tuple
     """
-    return _get_arrivals_uncached(
+    p_time, s_time, distance, dist_deg = _travel_times(
         float(trace_lat), float(trace_lon),
         float(ev_lat), float(ev_lon), float(ev_depth),
     )
+    return _ArrivalTime(p_time), _ArrivalTime(s_time), distance, dist_deg
 
 
 @lru_cache(maxsize=ARRIVALS_CACHE_MAX_SIZE)
-def _get_arrivals_uncached(trace_lat, trace_lon, ev_lat, ev_lon, ev_depth):
-    """Compute and memoize the arrivals for one geometry."""
+def _travel_times(trace_lat, trace_lon, ev_lat, ev_lon, ev_depth):
+    """Return the travel times and distances for one geometry."""
     dist_deg = locations2degrees(trace_lat, trace_lon, ev_lat, ev_lon)
     distance, _, _ = gps2dist_azimuth(
         trace_lat, trace_lon, ev_lat, ev_lon)
@@ -69,4 +78,7 @@ def _get_arrivals_uncached(trace_lat, trace_lon, ev_lat, ev_lon, ev_depth):
         source_depth_in_km=ev_depth,
         distance_in_degree=dist_deg,
         phase_list=['s', 'S'])
-    return p_arrivals[0], s_arrivals[0], distance, dist_deg
+    return (
+        float(p_arrivals[0].time), float(s_arrivals[0].time),
+        distance, dist_deg,
+    )
