@@ -74,6 +74,9 @@ Copyright (c) 2021-2026 Claudio Satriano <satriano@ipgp.fr>
 - A scan reading a staged waveform cache no longer takes a SQLite read
   lock for every lookup, since the copy is private and nothing writes
   it: the workers no longer queue on the cache on a busy node.
+- The writer of a scan resolves the event ids once instead of twice per
+  pair: it keeps the lookup tables in memory instead of running two
+  statements per pair, which was the bulk of the time of a large scan.
 
 ## [0.8.5] - 2026-11-09
 

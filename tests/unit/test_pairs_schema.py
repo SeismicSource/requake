@@ -583,6 +583,28 @@ class TestPairsSchema(unittest.TestCase):
         self.assertIsNone(pair_rows[0][1])
         self.assertEqual(len(metadata_rows), 0)
 
+    def test_written_events_are_looked_up_without_sql(self):
+        """An event id resolved once is served from memory afterwards."""
+        pairs_data = self._get_synthetic_pairs_data(2)
+        with self._patch_runtime_config(), patch.object(
+            pairs_module, 'PRIME_LOOKUP_ID_MIN_PAIRS', 1,
+        ):
+            scan_id = self._seed_scan_for_pairs(pairs_data)
+            write_pairs(pairs_data, scan_id, append=False)
+            with patch.object(
+                pairs_module,
+                'execute_with_retry',
+                side_effect=AssertionError('lookup reached SQLite'),
+            ):
+                event_id = pairs_module._lookup_id(
+                    None,
+                    pairs_module.EVENT_KEYS_TABLE,
+                    'event_id',
+                    'evid',
+                    'ev_000_a',
+                )
+            self.assertIsInstance(event_id, int)
+
 
 if __name__ == '__main__':
     unittest.main()

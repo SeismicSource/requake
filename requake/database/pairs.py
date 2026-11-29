@@ -58,16 +58,30 @@ _PAIR_WRITE_CONN = None
 _PAIR_WRITE_CONN_PATH = None
 _PAIR_WRITE_CONN_PID = None
 
+# Value-to-id maps of the lookup tables, kept for the life of the write
+# connection.  A scan resolves the same few hundred thousand events
+# millions of times, and in the single-threaded writer every miss costs
+# two SQL statements, which on a network filesystem is more expensive
+# than writing the pair itself.
+_LOOKUP_ID_CACHE = {EVENT_KEYS_TABLE: {}, TRACE_KEYS_TABLE: {}}
+_LOOKUP_ID_CACHE_PRIMED = False
+# Batches of at least this many pairs are worth loading the maps for.
+PRIME_LOOKUP_ID_MIN_PAIRS = 1000
+
 
 def close_pair_write_connection():
     """Close the process-local event-pairs write connection, if any."""
     global _PAIR_WRITE_CONN  # pylint: disable=global-statement
     global _PAIR_WRITE_CONN_PATH  # pylint: disable=global-statement
     global _PAIR_WRITE_CONN_PID  # pylint: disable=global-statement
+    global _LOOKUP_ID_CACHE_PRIMED  # pylint: disable=global-statement
     conn = _PAIR_WRITE_CONN
     _PAIR_WRITE_CONN = None
     _PAIR_WRITE_CONN_PATH = None
     _PAIR_WRITE_CONN_PID = None
+    _LOOKUP_ID_CACHE_PRIMED = False
+    for cache in _LOOKUP_ID_CACHE.values():
+        cache.clear()
     if conn is not None:
         with suppress(sqlite3.Error):
             conn.close()
@@ -139,19 +153,19 @@ class PairRecord(NamedTuple):
     cc_max: object
     sampling_rate_hz: object = None
 
-    def db_values(self, cursor, scan_id, event_cache, trace_cache):
+    def db_values(self, cursor, scan_id):
         """Return an event_pairs row tuple for SQLite insertion."""
         event1_id = _lookup_id(
             cursor, EVENT_KEYS_TABLE, 'event_id', 'evid',
-            self.event1.evid, event_cache,
+            self.event1.evid,
         )
         event2_id = _lookup_id(
             cursor, EVENT_KEYS_TABLE, 'event_id', 'evid',
-            self.event2.evid, event_cache,
+            self.event2.evid,
         )
         trace_key_id = _lookup_id(
             cursor, TRACE_KEYS_TABLE, 'trace_key_id', 'trace_id',
-            self.trace_id, trace_cache,
+            self.trace_id,
         )
         lag_samples = (
             int(self.lag_samples) if self.lag_samples is not None else None
@@ -393,15 +407,41 @@ def count_pairs_up_to(scan_id, cc_min, cc_max, limit,
         conn.close()
 
 
+def _prime_lookup_id_cache(cursor, npairs):
+    """
+    Load the lookup tables once the writer is used on many pairs.
+
+    The maps cost a few tens of megabytes and save two SQL statements
+    for every pair of a large scan.
+    """
+    global _LOOKUP_ID_CACHE_PRIMED  # pylint: disable=global-statement
+    if _LOOKUP_ID_CACHE_PRIMED or npairs < PRIME_LOOKUP_ID_MIN_PAIRS:
+        return
+    _LOOKUP_ID_CACHE_PRIMED = True
+    for table, id_column, value_column in (
+        (EVENT_KEYS_TABLE, 'event_id', 'evid'),
+        (TRACE_KEYS_TABLE, 'trace_key_id', 'trace_id'),
+    ):
+        cache = _LOOKUP_ID_CACHE[table]
+        cache.clear()
+        rows = execute_with_retry(
+            lambda table=table: cursor.execute(
+                f'SELECT {value_column}, {id_column} FROM {table}'
+            ).fetchall(),
+            f'load lookup ids from {table}',
+        )
+        cache.update((row[0], int(row[1])) for row in rows)
+
+
 def _lookup_id(
     cursor,
     table,
     id_column,
     value_column,
     value,
-    cache,
 ):
     """Return integer key for a lookup-table value, creating row if needed."""
+    cache = _LOOKUP_ID_CACHE[table]
     cached = cache.get(value)
     if cached is not None:
         return cached
@@ -500,11 +540,9 @@ def write_pair_records(pairs, scan_id, append=True):
                 )
         if pairs:
             _store_trace_metadata(cursor, pairs, scan_id)
-            event_cache = {}
-            trace_cache = {}
+            _prime_lookup_id_cache(cursor, len(pairs))
             pair_rows = [
-                pair.db_values(cursor, scan_id, event_cache, trace_cache)
-                for pair in pairs
+                pair.db_values(cursor, scan_id) for pair in pairs
             ]
             execute_with_retry(
                 lambda: cursor.executemany(
