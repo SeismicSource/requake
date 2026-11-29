@@ -10,6 +10,7 @@ Worker and pair-processing helpers for catalog-based repeater scans.
     (https://www.gnu.org/licenses/gpl-3.0-standalone.html)
 """
 import logging
+import multiprocessing
 import os
 import signal
 import time
@@ -70,11 +71,15 @@ MIN_WORKER_CACHE_SIZE = 2
 # pairs sharing their first event.  Without that, every neighbourhood is
 # scattered over all the workers and no cache can hold it: at 128 workers
 # a worker only sees 1/128 of each neighbourhood.
-PAIRS_PER_TASK = 200_000
+PAIRS_PER_TASK = 100_000
 # A small scan still has to keep every worker busy, so the block shrinks
 # when the pair list is too short to give each worker a few blocks.
 MIN_PAIRS_PER_TASK = 1_000
 BLOCKS_PER_WORKER = 4
+# The filtered traces are a second copy of the worker cache, and the
+# pair list of a large scan leaves little room: cap it at a fixed
+# number of traces (about 40 MiB in single precision each thousand).
+PROCESSED_CACHE_MAX_SIZE = 4_096
 # Recycle the worker pool after this many pairs.  A recycle makes the
 # pool wait for the tasks already dispatched, which costs a whole
 # PAIRS_PER_TASK, while the per-worker caches are bounded: keep one pool
@@ -254,7 +259,23 @@ def _use_processed_cache(max_size):
     _WORKER_PROCESSED = _ProcessedTraceCache(max_size)
 
 
-def _worker_initializer(cfg_dict, catalog, worker_cache_size):
+def _prepare_catalog_for_pool(catalog):
+    """
+    Return the catalog to send to the workers, or ``None`` to inherit it.
+
+    Sending the catalog costs a pickle and a copy per worker: for a
+    catalog of a few hundred thousand events that is minutes of startup
+    and gigabytes of memory.  A forking pool inherits the catalog from
+    this process instead, so only the spawning pools need the copy.
+    """
+    global _WORKER_CATALOG
+    if multiprocessing.get_start_method() == 'fork':
+        _WORKER_CATALOG = catalog
+        return None
+    return catalog
+
+
+def _worker_initializer(cfg_dict, worker_cache_size, catalog=None):
     """Initialize process-local worker state."""
     global _WORKER_WAVEFORM_PAIR
     global _WORKER_CATALOG
@@ -268,8 +289,9 @@ def _worker_initializer(cfg_dict, catalog, worker_cache_size):
     config.update(restored_cfg)
     _connect_worker_clients()
     config.catalog_waveform_cache_size = worker_cache_size
+    if catalog is not None:
+        _WORKER_CATALOG = catalog
     _WORKER_WAVEFORM_PAIR = WaveformPair()
-    _WORKER_CATALOG = catalog
     _WORKER_DIAGNOSTICS = ParallelWorkerDiagnostics()
     _WORKER_PROCESSED = _ProcessedTraceCache(worker_cache_size)
     parallel_log_sqlite_info()
@@ -346,7 +368,7 @@ class _ProcessedTraceCache:
     """
 
     def __init__(self, max_size):
-        self.max_size = max(int(max_size), 2)
+        self.max_size = max(min(int(max_size), PROCESSED_CACHE_MAX_SIZE), 2)
         self.hits = 0
         self.misses = 0
         self._traces = OrderedDict()
@@ -468,7 +490,9 @@ def _worker_process_pairs(idx_pairs):
     return {
         'results': results,
         'worker_pid': os.getpid(),
-        'rss_mb': get_memory_mb(fast=True),
+        # Pss, not Rss: the workers share the catalog and the pair
+        # arrays of the parent, and Rss would count them in full.
+        'rss_mb': get_memory_mb(),
         'worker_messages': tuple(capture_handler.messages),
         'worker_cache_stats': cache_stats,
     }
@@ -782,7 +806,11 @@ def _process_pair_chunk(
     with ProcessPoolExecutor(
         max_workers=nprocs,
         initializer=_worker_initializer,
-        initargs=(cfg_dict, tuple(catalog), worker_cache_size),
+        initargs=(
+            cfg_dict,
+            worker_cache_size,
+            _prepare_catalog_for_pool(catalog),
+        ),
     ) as executor:
         pool_startup = time.monotonic() - t_pool_create
         try:

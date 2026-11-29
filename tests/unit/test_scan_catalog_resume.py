@@ -43,6 +43,7 @@ from requake.scan.scan_catalog_workers import (
     _handle_block_result,
     _iter_pair_blocks,
     _pairs_per_task,
+    _prepare_catalog_for_pool,
     _silence_worker_console_logging,
 )
 
@@ -494,6 +495,53 @@ class TestScanCatalogResume(unittest.TestCase):
             WORKERS_MODULE._RESULT_OK, 1, 2,
         ))
 
+    def test_catalog_is_inherited_by_a_forking_pool(self):
+        """A forking pool inherits the catalog instead of copying it."""
+        catalog = [_DummyEvent('ev1')]
+        with patch.object(
+            WORKERS_MODULE.multiprocessing,
+            'get_start_method',
+            return_value='fork',
+        ):
+            sent = _prepare_catalog_for_pool(catalog)
+        self.assertIsNone(sent)
+        self.assertIs(WORKERS_MODULE._WORKER_CATALOG, catalog)
+
+    def test_catalog_is_sent_to_a_spawning_pool(self):
+        """A spawning pool has to receive the catalog."""
+        catalog = [_DummyEvent('ev1')]
+        with patch.object(
+            WORKERS_MODULE.multiprocessing,
+            'get_start_method',
+            return_value='spawn',
+        ):
+            sent = _prepare_catalog_for_pool(catalog)
+        self.assertIs(sent, catalog)
+
+    def test_worker_initializer_keeps_an_inherited_catalog(self):
+        """A worker that inherits the catalog must not lose it."""
+        inherited = [_DummyEvent('ev1')]
+        with patch.object(
+            WORKERS_MODULE, '_WORKER_CATALOG', inherited,
+        ), patch.object(
+            WORKERS_MODULE, '_silence_worker_console_logging',
+        ), patch.object(
+            WORKERS_MODULE, '_connect_worker_clients',
+        ), patch.object(
+            WORKERS_MODULE, 'from_picklable_config_dict',
+            return_value={},
+        ), patch.object(
+            WORKERS_MODULE, 'WaveformPair',
+        ), patch.object(
+            WORKERS_MODULE, 'ParallelWorkerDiagnostics',
+        ), patch.object(
+            WORKERS_MODULE, 'parallel_log_sqlite_info',
+        ), patch.object(
+            WORKERS_MODULE.signal, 'signal',
+        ):
+            WORKERS_MODULE._worker_initializer({}, 100, None)
+            self.assertIs(WORKERS_MODULE._WORKER_CATALOG, inherited)
+
     def test_processed_cache_reuses_the_filtered_trace(self):
         """Filtering a trace must happen once, not once per pair."""
         event = _DummyEvent('ev1')
@@ -534,8 +582,9 @@ class TestScanCatalogResume(unittest.TestCase):
 
     def test_pairs_per_task_balances_small_scans(self):
         """A short pair list still gives each worker several tasks."""
-        self.assertEqual(_pairs_per_task(9_578_329_698, 128), 200_000)
+        self.assertEqual(_pairs_per_task(9_578_329_698, 128), 100_000)
         self.assertEqual(_pairs_per_task(1_000_000, 128), 1_953)
+        self.assertEqual(_pairs_per_task(3_000_000, 8), 93_750)
         self.assertEqual(_pairs_per_task(10, 4), 1_000)
         self.assertEqual(_pairs_per_task(0, 8), 1_000)
 
