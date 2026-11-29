@@ -950,8 +950,13 @@ class TestScanCatalogResume(unittest.TestCase):
         batch_of_pairs = []
         with patch.object(
             WORKERS_MODULE, 'update_noninteractive_progress',
-        ), patch.object(WORKERS_MODULE.logger, 'warning') as warning, \
-                patch.object(WORKERS_MODULE.logger, 'debug') as debug:
+        ), patch.object(
+            WORKERS_MODULE.logger, 'isEnabledFor', return_value=True,
+        ), patch.object(
+            WORKERS_MODULE.logger, 'warning',
+        ) as warning, patch.object(
+            WORKERS_MODULE.logger, 'debug',
+        ) as debug:
             _handle_block_result(
                 payload,
                 catalog,

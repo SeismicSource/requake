@@ -9,6 +9,7 @@ Utility functions for Requake.
     GNU General Public License v3.0 or later
     (https://www.gnu.org/licenses/gpl-3.0-standalone.html)
 """
+import logging
 import os
 import sys
 import locale
@@ -26,11 +27,16 @@ locale.setlocale(locale.LC_ALL, '')
 
 
 _seen_msgs = set()
+_LEVEL_NUMBERS = {}
 
 
 def log_once(logger, level, msg, *args, **kwargs):
     """
     Log a message only once.
+
+    A message that the logger would drop is not even formatted: the
+    callers use this for conditions that repeat for every pair of a
+    scan, where hashing the text costs more than the pair itself.
 
     :param logger: Logger object.
     :type logger: logging.Logger
@@ -41,6 +47,14 @@ def log_once(logger, level, msg, *args, **kwargs):
     :param args: Arguments for the message.
     :param kwargs: Keyword arguments for the message.
     """
+    level_number = _LEVEL_NUMBERS.get(level)
+    if level_number is None:
+        if getattr(logger, level, None) is None:
+            raise ValueError(f'Invalid log level: {level}')
+        level_number = logging.getLevelName(level.upper())
+        _LEVEL_NUMBERS[level] = level_number
+    if not logger.isEnabledFor(level_number):
+        return
     text = str(msg)
     digest = hashlib.blake2b(
         text.encode('utf-8'),
@@ -49,10 +63,7 @@ def log_once(logger, level, msg, *args, **kwargs):
     if digest in _seen_msgs:
         return
     _seen_msgs.add(digest)
-    log_fn = getattr(logger, level, None)
-    if log_fn is None:
-        raise ValueError(f'Invalid log level: {level}')
-    log_fn(text, *args, **kwargs)
+    getattr(logger, level)(text, *args, **kwargs)
 
 
 def err_exit(msg):

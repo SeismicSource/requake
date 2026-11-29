@@ -74,6 +74,8 @@ Copyright (c) 2021-2026 Claudio Satriano <satriano@ipgp.fr>
 - A scan reading a staged waveform cache no longer takes a SQLite read
   lock for every lookup, since the copy is private and nothing writes
   it: the workers no longer queue on the cache on a busy node.
+- ``log_once`` drops a message that the logger would discard before
+  hashing it: a scan called it for every pair it could not analyze.
 - Travel times are memoized per geometry: a scan asked the velocity
   model for the same event over and over, and each answer deep-copied
   and depth-corrected the model, which took most of the time of a
