@@ -19,6 +19,7 @@ from contextlib import suppress
 from tqdm import tqdm
 
 from ..config import config, rq_exit
+from ..config.utils import format_duration
 from .slurm_diagnostics import (
     SLURM_CPU_SOURCES,
     slurm_parse_cpu_count,
@@ -189,7 +190,8 @@ def log_pair_timing_split(
         f'[rq:timing] Timing split per pair: '
         f'fetch={avg_fetch:.3f}s, cc={avg_crosscorr:.3f}s, '
         f'other={avg_other:.3f}s '
-        f'(window={pair_count:n} pairs, {elapsed:.1f}s total)'
+        f'(window={pair_count:n} pairs, '
+        f'{format_duration(elapsed)} total)'
     )
 
 

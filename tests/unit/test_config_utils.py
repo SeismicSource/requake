@@ -23,6 +23,7 @@ from unittest.mock import patch
 from requake.config import utils
 from requake.config.utils import (
     abort_requested,
+    format_duration,
     relative_path,
     request_abort,
     run_with_spinner,
@@ -383,6 +384,26 @@ class TestUncaughtExceptionReport(unittest.TestCase):
         self.assertFalse(
             any(line.startswith('│') for line in lines[bottom + 1:])
         )
+
+
+class TestFormatDuration(unittest.TestCase):
+    """Test formatting durations with a human-readable conversion."""
+
+    def test_short_duration_is_in_seconds(self):
+        """Durations below one minute are left in seconds."""
+        self.assertEqual(format_duration(5.3), '5.3s')
+        self.assertEqual(format_duration(59.9), '59.9s')
+
+    def test_minutes_conversion(self):
+        """Durations of one minute or more show minutes and seconds."""
+        self.assertEqual(format_duration(60.0), '60.0s (1m 0s)')
+        self.assertEqual(format_duration(296.8), '296.8s (4m 57s)')
+        self.assertEqual(format_duration(1553.1), '1553.1s (25m 53s)')
+
+    def test_hours_conversion(self):
+        """Durations of one hour or more show hours, minutes and seconds."""
+        self.assertEqual(
+            format_duration(3661.5), '3661.5s (1h 1m 2s)')
 
 
 if __name__ == '__main__':

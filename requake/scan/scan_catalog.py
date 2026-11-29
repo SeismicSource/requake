@@ -18,6 +18,7 @@ from ..config import (
     config,
     rq_exit,
 )
+from ..config.utils import format_duration
 from ..config.run_params import (
     parameters_digest,
     parameters_json,
@@ -142,8 +143,8 @@ def _order_catalog_spatially(catalog):
     order_dt = time.monotonic() - t_start
     logger.info(
         f'[rq:scan] Catalog reordered along a spatial curve '
-        f'in {order_dt:.1f}s, to keep neighbouring events together '
-        f'in the waveform cache'
+        f'in {format_duration(order_dt)}, to keep neighbouring events '
+        f'together in the waveform cache'
     )
 
 
@@ -180,7 +181,7 @@ def _process_pairs(catalog, scan_id, continue_scan=False, slurm_context=None):
     grouping_dt = time.monotonic() - t_grouping_start
     logger.info(
         f'[rq:scan] Valid-pair spatial grouping '
-        f'completed in {grouping_dt:.1f}s'
+        f'completed in {format_duration(grouping_dt)}'
     )
     skipped_npairs = 0
     candidate_npairs = len(valid_pair_idx)
@@ -203,7 +204,7 @@ def _process_pairs(catalog, scan_id, continue_scan=False, slurm_context=None):
         resume_filter_dt = time.monotonic() - t_resume_filter_start
         logger.info(
             f'[rq:scan] Loading existing pair IDs and applying mask '
-            f'completed in {resume_filter_dt:.1f}s'
+            f'completed in {format_duration(resume_filter_dt)}'
         )
     npairs = len(valid_pair_idx)
     total_valid_pairs = skipped_npairs + npairs
@@ -278,7 +279,8 @@ def scan_catalog():
         fix_dt = time.monotonic() - t_fix_start
         if fix_dt > 1.0:
             logger.info(
-                f'[rq:scan] Fixed non-locatable events in {fix_dt:.1f}s'
+                f'[rq:scan] Fixed non-locatable events in '
+                f'{format_duration(fix_dt)}'
             )
     except MetadataMismatchError as msg:
         logger.error(f'[rq:scan] {msg}')

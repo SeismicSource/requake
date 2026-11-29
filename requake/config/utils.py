@@ -141,6 +141,31 @@ def relative_path(path):
     return relative
 
 
+def format_duration(seconds):
+    """
+    Return a duration in seconds, with a human-readable conversion.
+
+    Durations shorter than one minute are left as they are.
+    Longer durations also show the equivalent hours, minutes and
+    seconds, e.g. ``1553.1s (25m 53s)``.
+
+    :param seconds: duration in seconds
+    :type seconds: float
+
+    :return: duration with a human-readable conversion
+    :rtype: str
+    """
+    seconds = max(float(seconds), 0.0)
+    if seconds < 60:
+        return f'{seconds:.1f}s'
+    minutes, secs = divmod(int(round(seconds)), 60)
+    hours, minutes = divmod(minutes, 60)
+    human = f'{minutes}m {secs}s'
+    if hours:
+        human = f'{hours}h {human}'
+    return f'{seconds:.1f}s ({human})'
+
+
 def write_sample_config(configspec, progname):
     """
     Write a sample configuration file.

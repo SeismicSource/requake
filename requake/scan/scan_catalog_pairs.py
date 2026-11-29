@@ -15,7 +15,7 @@ import logging
 import numpy as np
 from scipy.spatial import cKDTree
 from ..config import config
-from ..config.utils import run_with_spinner
+from ..config.utils import format_duration, run_with_spinner
 from ..database.pairs import read_event_key_rows, read_packed_pair_ids
 
 logger = logging.getLogger('scan_catalog')
@@ -181,7 +181,7 @@ def load_existing_pair_ids(catalog, scan_id):
     read_keys_dt = time.monotonic() - t_read_keys_start
     logger.info(
         f'[rq:pairs] {len(existing_ids):n} unique pairs '
-        f'loaded and packed in {read_keys_dt:.1f}s'
+        f'loaded and packed in {format_duration(read_keys_dt)}'
     )
     return existing_ids
 
@@ -257,6 +257,7 @@ def mask_existing_pair_indices(valid_pair_idx, existing_pair_ids, nevents):
     filtered = valid_pair_idx[:write]
     mask_dt = time.monotonic() - t_mask_start
     logger.info(
-        f'[rq:pairs] Existing-pair masking completed in {mask_dt:.1f}s'
+        '[rq:pairs] Existing-pair masking completed in '
+        f'{format_duration(mask_dt)}'
     )
     return filtered, skipped
