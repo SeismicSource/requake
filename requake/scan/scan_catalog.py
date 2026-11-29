@@ -44,6 +44,16 @@ from ..waveforms import (
     load_inventory,
     NoMetadataError, MetadataMismatchError,
 )
+from .scan_catalog_pair_list import (
+    build_pair_list,
+    load_pair_list,
+    open_pair_list,
+    pair_list_dir,
+    read_cursor,
+    remove_pair_list,
+    write_cursor,
+    write_pair_list,
+)
 from .scan_catalog_pairs import (
     build_valid_pair_indices,
     load_existing_pair_ids,
@@ -148,12 +158,122 @@ def _order_catalog_spatially(catalog):
     )
 
 
-def _process_pairs(catalog, scan_id, continue_scan=False, slurm_context=None):
+def _scan_is_complete(scan_id):
+    """Return True when a scan already ran to completion."""
+    try:
+        row = read_scan(scan_id)
+    except Exception:  # pylint: disable=broad-except
+        return False
+    return row is not None and row['status'] == SCAN_STATUS_COMPLETE
+
+
+def _stored_pair_count(scan_id):
+    """Return the number of pairs recorded as stored for a scan."""
+    try:
+        row = read_scan(scan_id)
+    except Exception:  # pylint: disable=broad-except
+        return None
+    value = row['npairs_stored'] if row is not None else None
+    return None if value is None else int(value)
+
+
+def _pair_list_from_disk(catalog, scan_id, catalog_id, params_hash):
+    """
+    Return the pair list of a scan, building it when needed.
+
+    The list is built once and kept on disk: a scan of a large catalog
+    holds billions of pairs, which are slow to build and cannot stay in
+    memory together with the workers.
+
+    :return: pair array (a memory map when it comes from disk), number of
+        pairs and whether the pairs came from disk
+    :rtype: tuple
+    """
+    nevents = len(catalog)
+    meta, pair_idx = load_pair_list(
+        scan_id,
+        catalog_id=catalog_id,
+        params_hash=params_hash,
+        nevents=nevents,
+    )
+    if meta is not None:
+        npairs = int(meta['npairs'])
+        logger.info(
+            f'[rq:scan] Reusing the pair list of scan {scan_id}: '
+            f'{npairs:n} pairs'
+        )
+        return pair_idx, npairs, True
+    logger.info(
+        '[rq:scan] Building valid event pairs...'
+    )
+    meta = build_pair_list(
+        catalog,
+        scan_id,
+        catalog_id=catalog_id,
+        params_hash=params_hash,
+    )
+    npairs = int(meta['npairs'])
+    return open_pair_list(scan_id, npairs), npairs, True
+
+
+def _mask_legacy_pairs(
+    catalog, scan_id, catalog_id, params_hash, valid_pair_idx, nevents,
+):
+    """
+    Drop the pairs already stored, for a scan without a pair list.
+
+    Scans started before the pair list was written to disk have no
+    cursor, so the pairs to skip are looked up in the database.  The
+    remaining ones are stored on disk, so that the next restart resumes
+    from a cursor instead of scanning the pair table.
+
+    :return: pairs left to process, their number and the number of
+        pairs dropped
+    :rtype: tuple
+    """
+    logger.info(
+        '[rq:scan] Continue-scan mode: loading existing pairs '
+        'for pre-processing mask'
+    )
+    t_resume_filter_start = time.monotonic()
+    existing_pair_ids = load_existing_pair_ids(catalog, scan_id)
+    valid_pair_idx, skipped_npairs = mask_existing_pair_indices(
+        valid_pair_idx,
+        existing_pair_ids,
+        nevents,
+    )
+    # Free the pair-ID set immediately after masking: it can be large
+    # and would otherwise stay in scope for the whole processing phase.
+    del existing_pair_ids
+    resume_filter_dt = time.monotonic() - t_resume_filter_start
+    logger.info(
+        f'[rq:scan] Loading existing pair IDs and applying mask '
+        f'completed in {format_duration(resume_filter_dt)}'
+    )
+    write_pair_list(
+        valid_pair_idx, scan_id, catalog_id, params_hash, nevents,
+    )
+    del valid_pair_idx
+    pair_idx, npairs, _ = _pair_list_from_disk(
+        catalog, scan_id, catalog_id, params_hash,
+    )
+    return pair_idx, npairs, skipped_npairs
+
+
+def _process_pairs(
+    catalog, scan_id, continue_scan=False, slurm_context=None,
+    catalog_id=None, params_hash=None,
+):
     """Process event pairs.
 
     :return: number of analyzed pairs and number of skipped pairs
     :rtype: tuple
     """
+    if continue_scan and _scan_is_complete(scan_id):
+        logger.info(
+            f'[rq:scan] Scan {scan_id} is already complete: nothing to do'
+        )
+        return 0, 0
     if not continue_scan:
         write_pair_records([], scan_id, append=False)
     # Ensure inventory is loaded in the parent process before parent-side
@@ -175,41 +295,49 @@ def _process_pairs(catalog, scan_id, continue_scan=False, slurm_context=None):
     store_trace_metadata_from_inventory(trace_ids, scan_id)
     nevents = len(catalog)
     initial_npairs = nevents * (nevents - 1) // 2
-    logger.info('[rq:scan] Building valid event pairs...')
+    on_disk = pair_list_dir(scan_id) is not None
     t_grouping_start = time.monotonic()
-    valid_pair_idx = build_valid_pair_indices(catalog)
+    reused = False
+    if on_disk:
+        valid_pair_idx, candidate_npairs, reused = _pair_list_from_disk(
+            catalog, scan_id, catalog_id, params_hash,
+        )
+    else:
+        logger.info('[rq:scan] Building valid event pairs...')
+        valid_pair_idx = build_valid_pair_indices(catalog)
+        candidate_npairs = len(valid_pair_idx)
     grouping_dt = time.monotonic() - t_grouping_start
     logger.info(
         f'[rq:scan] Valid-pair spatial grouping '
         f'completed in {format_duration(grouping_dt)}'
     )
     skipped_npairs = 0
-    candidate_npairs = len(valid_pair_idx)
-    if continue_scan:
+    stored_npairs = _stored_pair_count(scan_id) if continue_scan else None
+    needs_mask = continue_scan and not reused and on_disk
+    complete = stored_npairs is not None and (
+        stored_npairs >= candidate_npairs
+    )
+    if needs_mask and not complete:
+        valid_pair_idx, candidate_npairs, skipped_npairs = (
+            _mask_legacy_pairs(
+                catalog, scan_id, catalog_id, params_hash,
+                valid_pair_idx, nevents,
+            )
+        )
+    start_index = read_cursor(scan_id) if (continue_scan and on_disk) else 0
+    start_index = min(start_index, candidate_npairs)
+    if start_index:
         logger.info(
-            '[rq:scan] Continue-scan mode: loading existing pairs '
-            'for pre-processing mask'
+            f'[rq:scan] Resuming at pair {start_index:n} of '
+            f'{candidate_npairs:n}: the pairs before it are already '
+            'in the database'
         )
-        t_resume_filter_start = time.monotonic()
-        existing_pair_ids = load_existing_pair_ids(catalog, scan_id)
-        valid_pair_idx, skipped_npairs = mask_existing_pair_indices(
-            valid_pair_idx,
-            existing_pair_ids,
-            nevents,
-        )
-        # Free the pair-ID set immediately after masking.
-        # It can be large and would otherwise stay in scope
-        # for the entire pair-processing phase.
-        del existing_pair_ids
-        resume_filter_dt = time.monotonic() - t_resume_filter_start
-        logger.info(
-            f'[rq:scan] Loading existing pair IDs and applying mask '
-            f'completed in {format_duration(resume_filter_dt)}'
-        )
-    npairs = len(valid_pair_idx)
-    total_valid_pairs = skipped_npairs + npairs
+    npairs = candidate_npairs - start_index
+    total_valid_pairs = skipped_npairs + candidate_npairs
     nprocs = resolve_scan_catalog_nprocs(npairs, slurm_context or {})
-    ratio = npairs / initial_npairs if initial_npairs > 0 else 0.0
+    ratio = (
+        candidate_npairs / initial_npairs if initial_npairs > 0 else 0.0
+    )
     logger.info(f'[rq:scan] Initial pairs: {initial_npairs:n}')
     logger.info(f'[rq:scan] Candidate pairs: {candidate_npairs:n}')
     logger.info(f'[rq:scan] Final pairs: {npairs:n}')
@@ -218,19 +346,21 @@ def _process_pairs(catalog, scan_id, continue_scan=False, slurm_context=None):
     log_memory_usage(prefix='[parent before processing]')
     logger.info(
         f'[rq:scan] Processing {npairs:n} event pairs '
-        f'({skipped_npairs:n}/{total_valid_pairs:n} already processed)'
+        f'({skipped_npairs + start_index:n}/{total_valid_pairs:n} '
+        'already processed)'
     )
     analyzed_npairs = process_valid_pair_indices(
         catalog,
         valid_pair_idx,
         npairs,
-        initial_processed=skipped_npairs,
+        initial_processed=skipped_npairs + start_index,
         total_pairs=total_valid_pairs,
         nprocs=nprocs,
         slurm_context=slurm_context,
         scan_id=scan_id,
+        start_index=start_index,
     )
-    if continue_scan:
+    if skipped_npairs:
         logger.info(
             f'[rq:scan] Skipped {skipped_npairs:n} event pairs '
             f'already present in the database'
@@ -311,6 +441,7 @@ def scan_catalog():
             nevents=nevents,
             label=getattr(config.args, 'label', None),
         )
+        write_cursor(scan_id, 0)
         logger.info(f'[rq:scan] Replacing scan {scan_id}')
     elif continue_scan:
         logger.info(f'[rq:scan] Continuing scan {scan_id}')
@@ -333,6 +464,8 @@ def scan_catalog():
             scan_id,
             continue_scan=continue_scan,
             slurm_context=slurm_context,
+            catalog_id=catalog_id,
+            params_hash=params_hash,
         )
         status = SCAN_STATUS_COMPLETE
     except BrokenProcessPool as err:
@@ -354,6 +487,12 @@ def scan_catalog():
         if staging is not None:
             with contextlib.suppress(Exception):
                 merge_staged_cache(staging)
+        if status == SCAN_STATUS_COMPLETE and not config.get(
+            'catalog_scan_keep_pair_list', False
+        ):
+            # The scan is done: nothing will resume it, and the list of
+            # pairs of a large catalog takes tens of gigabytes.
+            remove_pair_list(scan_id)
     logger.info(f'[rq:scan] Processed {npairs:n} event pairs')
     logger.info(
         f'[rq:scan] Done! Scan {scan_id} written to: {display_db_path()}'

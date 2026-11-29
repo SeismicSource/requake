@@ -93,32 +93,44 @@ def spatial_order_indices(catalog):
     return np.argsort(keys, kind='stable')
 
 
-def build_valid_pair_indices(catalog):
-    """Build grouped event-pair indices using int32 storage."""
+def iter_pair_groups(catalog):
+    """
+    Yield the pairs sharing a first event.
+
+    :param catalog: catalog events
+    :return: pairs of (index of the first event, sorted second events)
+    :rtype: iterator
+    """
     nevents = len(catalog)
     coords, tree, chord_dist = _build_spatial_index(catalog)
     if coords is None:
-        return np.empty((0, 2), dtype=np.int32)
+        return
     logger.info(
         '[rq:pairs] Grouping valid pairs while building '
         'the spatial index...'
     )
-    counts = np.empty(nevents, dtype=np.int32)
-    grouped_seconds = []
-    npairs = 0
-    for idx, coord in enumerate(coords):
-        neighbors = np.asarray(
-            tree.query_ball_point(coord, chord_dist),
+    for idx in range(nevents):
+        seconds = np.asarray(
+            tree.query_ball_point(coords[idx], chord_dist),
             dtype=np.int32,
         )
-        neighbors = neighbors[neighbors > idx]
+        seconds = seconds[seconds > idx]
         # Processing neighbours in index order keeps the waveform cache
         # accesses monotonic, which greatly improves locality.
-        neighbors.sort()
-        grouped_seconds.append(neighbors)
-        n_neighbors = len(neighbors)
-        counts[idx] = n_neighbors
-        npairs += n_neighbors
+        seconds.sort()
+        yield idx, seconds
+
+
+def build_valid_pair_indices(catalog):
+    """Build grouped event-pair indices using int32 storage."""
+    nevents = len(catalog)
+    counts = np.zeros(nevents, dtype=np.int32)
+    grouped_seconds = []
+    npairs = 0
+    for idx, seconds in iter_pair_groups(catalog):
+        grouped_seconds.append(seconds)
+        counts[idx] = len(seconds)
+        npairs += len(seconds)
     if npairs == 0:
         return np.empty((0, 2), dtype=np.int32)
     pair_idx = np.empty((npairs, 2), dtype=np.int32)
@@ -161,6 +173,7 @@ def log_pair_grouping_stats(valid_pair_idx):
     monotonic = bool(np.all(first[:-1] <= first[1:]))
     boundaries = np.flatnonzero(first[1:] != first[:-1]) + 1
     run_lengths = np.diff(np.concatenate(([0], boundaries, [npairs])))
+    _AVG_GROUP_SIZE['pairs'] = float(run_lengths.mean())
     _AVG_GROUP_SIZE['pairs'] = float(run_lengths.mean())
     logger.info(
         f'[rq:pairs] Pair grouping: '

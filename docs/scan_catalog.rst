@@ -192,6 +192,17 @@ specific scan, ``-l``/``--label`` to give it a name, and
 ``requake list scans`` to see what is stored.  See
 :doc:`catalogs_scans_builds`.
 
+The list of event pairs is written next to the database, in
+``OUTDIR/scan_<id>_pairs``, and the position reached is saved with it
+every 30 s.  Resuming a large scan therefore does not rebuild the pair
+list, which takes tens of minutes on a catalog of several hundred
+thousand events, and it starts from the pair it stopped at.  The pairs
+of the blocks that were running when the scan stopped are analyzed
+again; storing a pair replaces it, so the result is unchanged.  Set
+``catalog_scan_keep_pair_list`` to ``True`` to keep the list when the
+scan completes, e.g. to reuse it for a scan with the same parameters;
+otherwise it is removed, since it takes tens of gigabytes.
+
 
 Slurm clusters
 --------------

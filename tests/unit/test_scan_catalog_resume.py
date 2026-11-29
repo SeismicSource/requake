@@ -36,6 +36,7 @@ from requake.scan.slurm_diagnostics import (
     slurm_progress_suffix,
 )
 from requake.scan.scan_catalog_workers import (
+    _PairCursor,
     _ParallelCacheStatsCollector,
     _ProcessedTraceCache,
     _effective_worker_cache_size,
@@ -89,7 +90,7 @@ class _RecordingExecutor:
         del exc_type, exc, tb
         return False
 
-    def submit(self, fn, idx_block):
+    def submit(self, fn, idx_block, start=0):
         del fn
         results = [
             (
@@ -108,6 +109,7 @@ class _RecordingExecutor:
         ]
         future = _FakeFuture(
             {
+                'start': start,
                 'results': results,
                 'worker_pid': 100 + int(results[0][1]),
                 'worker_messages': (),
@@ -614,14 +616,85 @@ class TestScanCatalogResume(unittest.TestCase):
         self.assertEqual(_pairs_per_task(10, 4), 1_000)
         self.assertEqual(_pairs_per_task(0, 8), 1_000)
 
+    def test_pair_cursor_follows_the_unfinished_blocks(self):
+        """The cursor must stop at the lowest block still running."""
+        stored = []
+        cursor = _PairCursor(1, 0, lambda scan_id, value: stored.append(value))
+        cursor.submitted(0, 100)
+        cursor.submitted(100, 100)
+        cursor.submitted(200, 100)
+        self.assertEqual(cursor.value(), 0)
+        cursor.completed(0)
+        self.assertEqual(cursor.value(), 100)
+        cursor.completed(200)
+        self.assertEqual(cursor.value(), 100)
+        cursor.completed(100)
+        self.assertEqual(cursor.value(), 300)
+
+    def test_pair_cursor_persists_after_the_interval(self):
+        """The cursor must reach the disk, after flushing the rows."""
+        written = []
+        cursor = _PairCursor(
+            1, 0, lambda scan_id, value: written.append(value),
+        )
+        cursor.last_write -= 3600
+        cursor.submitted(0, 100)
+        cursor.completed(0)
+        flush = MagicMock()
+        cursor.maybe_persist(flush)
+        flush.assert_called_once()
+        self.assertEqual(written, [100])
+        # A second call within the interval writes nothing.
+        cursor.submitted(100, 100)
+        cursor.completed(100)
+        cursor.maybe_persist(flush)
+        self.assertEqual(written, [100])
+        # Unless the scan asks for it.
+        cursor.maybe_persist(flush, force=True)
+        self.assertEqual(written, [100, 200])
+
+    def test_pair_cursor_does_not_move_backwards(self):
+        """A cursor already stored must not be written again."""
+        written = []
+        cursor = _PairCursor(
+            1, 50, lambda scan_id, value: written.append(value),
+        )
+        cursor.advance(0)
+        cursor.maybe_persist(MagicMock(), force=True)
+        self.assertEqual(written, [])
+
+    def test_resuming_a_complete_scan_does_nothing(self):
+        """A scan that ran to completion must not be reprocessed."""
+        with patch.object(
+            SCAN_CATALOG_MODULE, '_scan_is_complete', return_value=True,
+        ), patch.object(
+            SCAN_CATALOG_MODULE, 'build_valid_pair_indices',
+        ) as build, patch.object(
+            SCAN_CATALOG_MODULE, 'process_valid_pair_indices',
+        ) as process:
+            result = _process_pairs(
+                [_DummyEvent('A')], 1, continue_scan=True, slurm_context={},
+            )
+        self.assertEqual(result, (0, 0))
+        build.assert_not_called()
+        process.assert_not_called()
+
     def test_iter_pair_blocks_is_contiguous(self):
         """Task blocks should be contiguous slices covering every pair."""
         pair_idx = np.array([[idx, idx + 1] for idx in range(7)])
         blocks = list(_iter_pair_blocks(pair_idx, 3))
-        self.assertEqual([len(block) for block in blocks], [3, 3, 1])
+        self.assertEqual([start for start, _ in blocks], [0, 3, 6])
+        self.assertEqual([len(block) for _, block in blocks], [3, 3, 1])
         np.testing.assert_array_equal(
-            np.concatenate(blocks, axis=0), pair_idx,
+            np.concatenate([block for _, block in blocks], axis=0), pair_idx,
         )
+
+    def test_iter_pair_blocks_starts_where_the_scan_resumes(self):
+        """A resumed scan must skip the pairs below the cursor."""
+        pair_idx = np.array([[idx, idx + 1] for idx in range(10)])
+        blocks = list(_iter_pair_blocks(pair_idx, 3, start=4))
+        self.assertEqual([start for start, _ in blocks], [4, 7])
+        np.testing.assert_array_equal(blocks[0][1], pair_idx[4:7])
 
     def test_parallel_path_bounds_pending_futures(self):
         """Parallel scheduler should never exceed max_pending futures."""

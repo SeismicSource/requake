@@ -76,6 +76,8 @@ PAIRS_PER_TASK = 100_000
 # when the pair list is too short to give each worker a few blocks.
 MIN_PAIRS_PER_TASK = 1_000
 BLOCKS_PER_WORKER = 4
+# How often the pair cursor is written to disk.
+CURSOR_PERSIST_INTERVAL = 30.0
 # The filtered traces are a second copy of the worker cache, and the
 # pair list of a large scan leaves little room: cap it at a fixed
 # number of traces (about 40 MiB in single precision each thousand).
@@ -407,6 +409,64 @@ class _ProcessedTraceCache:
         }
 
 
+class _PairCursor:
+    """
+    Track how far a scan got through its pair list.
+
+    Blocks are handed to the workers in order but complete out of order,
+    so the pairs below the *lowest unfinished block* are the only ones
+    guaranteed to be in the database.  That position is what a restart
+    resumes from; the pairs of the blocks still running are analyzed
+    again, which is harmless because writing a pair replaces it.
+    """
+
+    def __init__(self, scan_id, start_index, write):
+        self.scan_id = int(scan_id)
+        self.start_index = int(start_index)
+        self.next_start = int(start_index)
+        self.outstanding = {}
+        self.persisted = int(start_index)
+        self.last_write = time.monotonic()
+        self._write = write
+
+    def submitted(self, start, length):
+        """Record a block handed to a worker."""
+        self.outstanding[int(start)] = int(length)
+        self.next_start = int(start) + int(length)
+
+    def completed(self, start):
+        """Record a block whose results were stored."""
+        self.outstanding.pop(int(start), None)
+
+    def advance(self, count):
+        """Move forward by count pairs, when pairs are done in order."""
+        self.next_start = self.start_index + int(count)
+
+    def value(self):
+        """Return the first pair index that is not known to be stored."""
+        return min(self.outstanding) if self.outstanding else self.next_start
+
+    def maybe_persist(self, flush, force=False):
+        """
+        Store the cursor, after flushing the pending rows.
+
+        :param flush: callable writing the pending pair rows to the
+            database
+        :param force: persist even when the interval has not elapsed
+        """
+        value = self.value()
+        if value <= self.persisted:
+            return
+        if not force and time.monotonic() - self.last_write < (
+            CURSOR_PERSIST_INTERVAL
+        ):
+            return
+        flush()
+        self._write(self.scan_id, value)
+        self.persisted = value
+        self.last_write = time.monotonic()
+
+
 _RESULT_OK = 0
 _RESULT_NO_WAVEFORM = 1
 _RESULT_ERROR = 2
@@ -474,7 +534,7 @@ def _worker_process_pair(idx1, idx2):
         )
 
 
-def _worker_process_pairs(idx_pairs):
+def _worker_process_pairs(idx_pairs, start=0):
     """Process a contiguous block of pair indices in a worker."""
     root_logger = logging.getLogger()
     capture_handler = _WorkerLogCaptureHandler()
@@ -489,6 +549,7 @@ def _worker_process_pairs(idx_pairs):
     if _WORKER_PROCESSED is not None:
         cache_stats.update(_WORKER_PROCESSED.get_cache_stats())
     return {
+        'start': start,
         'results': results,
         'worker_pid': os.getpid(),
         # Pss, not Rss: the workers share the catalog and the pair
@@ -505,10 +566,10 @@ def _pairs_per_task(npairs, nprocs):
     return min(PAIRS_PER_TASK, max(MIN_PAIRS_PER_TASK, balanced))
 
 
-def _iter_pair_blocks(pair_indices, block_size=PAIRS_PER_TASK):
-    """Yield contiguous blocks of pair indices of at most block_size."""
-    for start in range(0, len(pair_indices), block_size):
-        yield pair_indices[start:start + block_size]
+def _iter_pair_blocks(pair_indices, block_size=PAIRS_PER_TASK, start=0):
+    """Yield the start index and pairs of contiguous blocks."""
+    for position in range(start, len(pair_indices), block_size):
+        yield position, pair_indices[position:position + block_size]
 
 
 def _warn_if_cache_cannot_hold_a_group(worker_cache_size, nprocs):
@@ -720,14 +781,16 @@ def _drain_pending_futures(
     show_pbar,
     pbar,
     batch_of_pairs,
+    cursor=None,
 ):
     """Drain all remaining pending futures before closing the pool."""
     while pending:
         wait_for_sigint_pause()
         done, pending = wait(pending, return_when=FIRST_COMPLETED)
         for future in done:
+            payload = future.result()
             _handle_block_result(
-                future.result(),
+                payload,
                 catalog,
                 cache_stats,
                 total_analyzed,
@@ -736,6 +799,9 @@ def _drain_pending_futures(
                 pbar,
                 batch_of_pairs,
             )
+            if cursor is not None:
+                cursor.completed(payload.get('start'))
+                cursor.maybe_persist(_batch_flusher(batch_of_pairs, state))
 
 
 def _record_slow_task(payload, task_duration, detector):
@@ -764,6 +830,7 @@ def _handle_done_futures(
     batch_of_pairs,
     t_before_wait,
     slow_task_detector,
+    cursor=None,
 ):
     """Process completed futures and resubmit new work."""
     for future in done:
@@ -777,31 +844,65 @@ def _handle_done_futures(
             payload, catalog, cache_stats, total_analyzed,
             state, show_pbar, pbar, batch_of_pairs,
         )
+        if cursor is not None:
+            cursor.completed(payload.get('start'))
+            cursor.maybe_persist(_batch_flusher(batch_of_pairs, state))
         if total_analyzed[0] - _handle_done_futures.chunk_start >= (
             _handle_done_futures._chunk_size
         ):
             _drain_pending_futures(
                 pending, catalog, cache_stats, total_analyzed,
-                state, show_pbar, pbar, batch_of_pairs,
+                state, show_pbar, pbar, batch_of_pairs, cursor=cursor,
             )
             return True
         try:
-            idx_block = next(valid_pair_idx_iter)
+            block_start, idx_block = next(valid_pair_idx_iter)
         except StopIteration:
             continue
-        pending.add(executor.submit(_worker_process_pairs, idx_block))
+        pending.add(
+            executor.submit(_worker_process_pairs, idx_block, block_start)
+        )
+        if cursor is not None:
+            cursor.submitted(block_start, len(idx_block))
     return False
 
 
-def _fill_initial_pending(executor, valid_pair_idx_iter, max_pending):
+def _batch_flusher(batch_of_pairs, state):
+    """Return a callable writing the pending pair rows to the database."""
+    def _flush():
+        if batch_of_pairs:
+            write_pair_records(
+                batch_of_pairs, state['scan_id'], append=True,
+            )
+            batch_of_pairs.clear()
+    return _flush
+
+
+def _make_pair_cursor(scan_id, start_index):
+    """Return a cursor for the pair list of a scan, when it is on disk."""
+    if scan_id is None:
+        return None
+    from .scan_catalog_pair_list import has_pair_list, write_cursor
+    if not has_pair_list(scan_id):
+        return None
+    return _PairCursor(scan_id, start_index, write_cursor)
+
+
+def _fill_initial_pending(
+    executor, valid_pair_idx_iter, max_pending, cursor=None,
+):
     """Submit initial batch of futures up to max_pending."""
     pending = set()
     while len(pending) < max_pending:
         try:
-            idx_block = next(valid_pair_idx_iter)
+            block_start, idx_block = next(valid_pair_idx_iter)
         except StopIteration:
             break
-        pending.add(executor.submit(_worker_process_pairs, idx_block))
+        pending.add(
+            executor.submit(_worker_process_pairs, idx_block, block_start)
+        )
+        if cursor is not None:
+            cursor.submitted(block_start, len(idx_block))
     return pending
 
 
@@ -819,6 +920,7 @@ def _process_pair_chunk(
     total_analyzed,
     chunk_id=0,
     slow_task_detector=None,
+    cursor=None,
 ):
     """Process one chunk of pairs with a fresh ProcessPoolExecutor.
 
@@ -849,6 +951,7 @@ def _process_pair_chunk(
             pending = _fill_initial_pending(
                 executor, valid_pair_idx_iter,
                 _max_pending_futures(nprocs),
+                cursor=cursor,
             )
             while pending:
                 wait_for_sigint_pause()
@@ -861,6 +964,7 @@ def _process_pair_chunk(
                     catalog, cache_stats, total_analyzed,
                     state, show_pbar, pbar, batch_of_pairs,
                     t_before_wait, slow_task_detector,
+                    cursor=cursor,
                 )
                 if chunk_done:
                     pool_shutdown = time.monotonic() - t_pool_create
@@ -931,6 +1035,8 @@ def _process_valid_pair_indices_parallel(
     state,
     show_pbar,
     pbar,
+    start_index=0,
+    cursor=None,
 ):
     """Process valid pair indices with a pool of workers."""
     nprocs = state['nprocs']
@@ -946,7 +1052,9 @@ def _process_valid_pair_indices_parallel(
     batch_of_pairs = []
     total_analyzed = [0]
     cfg_dict = to_picklable_config_dict(config)
-    pair_iter = iter(_iter_pair_blocks(valid_pair_idx, block_size))
+    pair_iter = iter(
+        _iter_pair_blocks(valid_pair_idx, block_size, start_index)
+    )
     chunk_size = (
         WORKER_RECYCLE_CHUNK_SIZE
         if WORKER_RECYCLE_CHUNK_SIZE > 0
@@ -975,6 +1083,7 @@ def _process_valid_pair_indices_parallel(
             total_analyzed,
             chunk_id=chunk,
             slow_task_detector=slow_task_detector,
+            cursor=cursor,
         )
         batch_of_pairs.extend(chunk_batch)
         if system_snapshot is not None:
@@ -994,6 +1103,10 @@ def _process_valid_pair_indices_parallel(
         state,
         cache_stats,
     )
+    if cursor is not None:
+        cursor.maybe_persist(
+            _batch_flusher(batch_of_pairs, state), force=True,
+        )
     return total_analyzed[0]
 
 
@@ -1006,6 +1119,7 @@ def process_valid_pair_indices(
     nprocs=1,
     slurm_context=None,
     scan_id=None,
+    start_index=0,
 ):
     """Process valid pairs from index pairs."""
     logger.info('[rq:scan] Computing waveform cross-correlation...')
@@ -1018,6 +1132,7 @@ def process_valid_pair_indices(
     state['nprocs'] = nprocs
     state['slurm_context'] = slurm_context or {}
     show_pbar, pbar = init_progress_bar(state)
+    cursor = _make_pair_cursor(scan_id, start_index)
     if nprocs > 1 and npairs > 0:
         return _process_valid_pair_indices_parallel(
             catalog,
@@ -1026,12 +1141,15 @@ def process_valid_pair_indices(
             state,
             show_pbar,
             pbar,
+            start_index=start_index,
+            cursor=cursor,
         )
     waveform_pair = WaveformPair()
     _use_processed_cache(_effective_worker_cache_size(1))
     batch_of_pairs = []
     analyzed_pairs = 0
-    for processed, (idx1, idx2) in enumerate(valid_pair_idx, start=1):
+    pairs = valid_pair_idx[start_index:start_index + npairs]
+    for processed, (idx1, idx2) in enumerate(pairs, start=1):
         update_noninteractive_progress(
             state,
             waveform_pair,
@@ -1048,6 +1166,9 @@ def process_valid_pair_indices(
             batch_of_pairs,
             state,
         )
+        if cursor is not None:
+            cursor.advance(processed)
+            cursor.maybe_persist(_batch_flusher(batch_of_pairs, state))
     _finalize_pair_processing(
         batch_of_pairs,
         pbar,
@@ -1055,4 +1176,8 @@ def process_valid_pair_indices(
         state,
         waveform_pair,
     )
+    if cursor is not None:
+        cursor.maybe_persist(
+            _batch_flusher(batch_of_pairs, state), force=True,
+        )
     return analyzed_pairs

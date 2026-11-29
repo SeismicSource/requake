@@ -41,6 +41,13 @@ Copyright (c) 2021-2026 Claudio Satriano <satriano@ipgp.fr>
   for every pair: a worker keeps the filtered traces of the events it
   sees and reuses them, which nearly halves the time spent per pair.
   Serial scans use the same cache.
+- A catalog scan writes its event-pair list to
+  ``OUTDIR/scan_<id>_pairs`` and saves the position it reached, so
+  ``--resume`` no longer rebuilds the list nor scans the pair table to
+  find the pairs already done.  A restart of a large scan now takes a
+  minute instead of the better part of an hour, and the pair list no
+  longer has to stay in memory.  Set ``catalog_scan_keep_pair_list`` to
+  keep the list when the scan completes.
 - Scan workers keep their cached traces in single precision, halving
   the memory of the waveform cache without changing the results.
 - The scan warns when ``catalog_waveform_cache_size_parallel`` cannot
