@@ -147,7 +147,11 @@ consecutive pairs share their waveforms, so each worker keeps a
 neighbourhood of events in its cache.  Size
 ``catalog_waveform_cache_size_parallel`` to hold a few times the
 average number of pairs per event, which the scan prints as
-``avg consecutive pairs per first event``.
+``avg consecutive pairs per first event``.  Consecutive pairs share a
+cache only if they reach the same worker, so the scan gives each worker
+a contiguous block of about 200,000 pairs instead of single pairs.
+Handed out one pair at a time, every worker would see a random
+``1/nprocs`` slice of each neighbourhood and miss on most of it.
 
 *Workers.*  Each worker holds its own copy of the traces it caches, so
 the worker count, the cache size per worker and the trace length

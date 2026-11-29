@@ -35,6 +35,12 @@ Copyright (c) 2021-2026 Claudio Satriano <satriano@ipgp.fr>
   no window is downloaded twice.
 - New ``wfcache prefetch --claim-ttl`` and ``--clear-claims`` options;
   ``wfcache inspect`` reports the active claims.
+- Scan timings longer than a minute also show the equivalent minutes and
+  hours, e.g. ``1553.1s (25m 53s)``.
+- Parallel scans hand out blocks of contiguous pairs instead of single
+  pairs, so the waveforms of a neighbourhood reach the same worker and
+  are found in its cache.  With one pair per task, workers spent most of
+  their time fetching and the inter-process overhead capped the scan.
 
 ## [0.8.5] - 2026-11-09
 

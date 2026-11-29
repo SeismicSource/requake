@@ -39,7 +39,8 @@ from requake.scan.scan_catalog_workers import (
     _effective_worker_cache_size,
     _max_pending_futures,
     process_valid_pair_indices,
-    _result_to_pair_record,
+    _handle_block_result,
+    _iter_pair_blocks,
     _silence_worker_console_logging,
 )
 
@@ -84,21 +85,27 @@ class _RecordingExecutor:
         del exc_type, exc, tb
         return False
 
-    def submit(self, fn, idx_pair):
+    def submit(self, fn, idx_block):
         del fn
-        idx1, idx2 = idx_pair
+        results = [
+            (
+                WORKERS_MODULE._RESULT_OK,
+                int(idx1),
+                int(idx2),
+                'WI.TDBA.00.HHZ',
+                0,
+                1.0,
+                100.0,
+                0.0,
+                0.0,
+                '',
+            )
+            for idx1, idx2 in idx_block
+        ]
         future = _FakeFuture(
             {
-                'status': 'ok',
-                'idx1': int(idx1),
-                'idx2': int(idx2),
-                'worker_pid': 100 + int(idx1),
-                'trace_id': 'WI.TDBA.00.HHZ',
-                'lag_samples': 0,
-                'cc_max': 1.0,
-                'sampling_rate_hz': 100.0,
-                'fetch_dt': 0.0,
-                'crosscorr_dt': 0.0,
+                'results': results,
+                'worker_pid': 100 + int(results[0][1]),
                 'worker_messages': (),
                 'worker_cache_stats': {},
             },
@@ -324,9 +331,9 @@ class TestScanCatalogResume(unittest.TestCase):
 
     def test_max_pending_futures_is_bounded(self):
         """Pending futures should have a deterministic lower bound."""
-        self.assertEqual(_max_pending_futures(1), 32)
-        self.assertEqual(_max_pending_futures(8), 32)
-        self.assertEqual(_max_pending_futures(20), 40)
+        self.assertEqual(_max_pending_futures(1), 8)
+        self.assertEqual(_max_pending_futures(4), 8)
+        self.assertEqual(_max_pending_futures(20), 20)
 
     def test_effective_worker_cache_size_splits_global_cache(self):
         """Without override, parallel cache should split global budget."""
@@ -422,8 +429,8 @@ class TestScanCatalogResume(unittest.TestCase):
         self.assertEqual(call_order[0], 'load_inventory')
         self.assertEqual(call_order[1], 'store_trace_metadata')
 
-    def test_worker_process_pair_returns_compact_payload(self):
-        """Worker payload should contain only compact scalar-like fields."""
+    def test_worker_process_pairs_returns_compact_payload(self):
+        """Block payload should carry compact per-pair result tuples."""
         dummy_pair_record = SimpleNamespace(
             trace_id='WI.TDBA.00.HHZ',
             lag_samples=12,
@@ -455,22 +462,44 @@ class TestScanCatalogResume(unittest.TestCase):
         ), patch.object(
             WORKERS_MODULE,
             '_WORKER_CATALOG',
-            [_DummyEvent('A'), _DummyEvent('B')],
+            [_DummyEvent('A'), _DummyEvent('B'), _DummyEvent('C')],
         ), patch.object(
             WORKERS_MODULE,
             '_process_pair',
             return_value=(dummy_pair_record, 0.1, 0.2),
         ), patch.object(WORKERS_MODULE.os, 'getpid', return_value=321):
-            result = WORKERS_MODULE._worker_process_pair((0, 1))
-        self.assertEqual(result['idx1'], 0)
-        self.assertEqual(result['idx2'], 1)
-        self.assertEqual(result['worker_pid'], 321)
-        self.assertIsInstance(result['trace_id'], str)
-        self.assertIsInstance(result['lag_samples'], int)
-        self.assertIsInstance(result['cc_max'], float)
-        self.assertIsInstance(result['sampling_rate_hz'], float)
-        self.assertIsInstance(result['worker_messages'], tuple)
-        self.assertIsInstance(result['worker_cache_stats'], dict)
+            payload = WORKERS_MODULE._worker_process_pairs(
+                np.array([[0, 1], [1, 2]]),
+            )
+        self.assertEqual(payload['worker_pid'], 321)
+        self.assertIsInstance(payload['worker_messages'], tuple)
+        self.assertIsInstance(payload['worker_cache_stats'], dict)
+        results = payload['results']
+        expected = (
+            WORKERS_MODULE._RESULT_OK,
+            0,
+            1,
+            'WI.TDBA.00.HHZ',
+            12,
+            0.95,
+            100.0,
+            0.1,
+            0.2,
+            '',
+        )
+        self.assertEqual(results[0], expected)
+        self.assertEqual(results[1][:3], (
+            WORKERS_MODULE._RESULT_OK, 1, 2,
+        ))
+
+    def test_iter_pair_blocks_is_contiguous(self):
+        """Task blocks should be contiguous slices covering every pair."""
+        pair_idx = np.array([[idx, idx + 1] for idx in range(7)])
+        blocks = list(_iter_pair_blocks(pair_idx, 3))
+        self.assertEqual([len(block) for block in blocks], [3, 3, 1])
+        np.testing.assert_array_equal(
+            np.concatenate(blocks, axis=0), pair_idx,
+        )
 
     def test_parallel_path_bounds_pending_futures(self):
         """Parallel scheduler should never exceed max_pending futures."""
@@ -633,34 +662,78 @@ class TestScanCatalogResume(unittest.TestCase):
             root_logger.handlers.extend(original_handlers)
             root_logger.setLevel(original_level)
 
-    def test_result_to_pair_record_logs_worker_messages_in_parent(self):
+    def test_handle_block_result_logs_worker_messages_in_parent(self):
         """Forwarded worker messages should be logged by parent once."""
-        result = {
-            'status': 'no_waveform',
-            'idx1': 0,
-            'idx2': 1,
-            'trace_id': 'WI.TDBA.00.HHZ',
-            'message': 'worker failure detail',
-            'fetch_dt': 0.0,
-            'crosscorr_dt': 0.0,
+        payload = {
+            'results': [
+                (
+                    WORKERS_MODULE._RESULT_NO_WAVEFORM,
+                    0,
+                    1,
+                    'WI.TDBA.00.HHZ',
+                    None,
+                    None,
+                    None,
+                    0.0,
+                    0.0,
+                    'unique worker failure detail 1',
+                ),
+                (
+                    WORKERS_MODULE._RESULT_OK,
+                    1,
+                    2,
+                    'WI.TDBA.00.HHZ',
+                    3,
+                    0.5,
+                    100.0,
+                    0.1,
+                    0.2,
+                    '',
+                ),
+            ],
+            'worker_pid': 7,
             'worker_messages': (
-                'worker warning one',
-                'worker warning one',
-                'worker failure detail',
+                'unique worker warning one',
+                'unique worker warning one',
             ),
+            'worker_cache_stats': {},
         }
-        catalog = [_DummyEvent('A'), _DummyEvent('B')]
-        with patch.object(WORKERS_MODULE.logger, 'warning') as warning:
-            pair_record, fetch_dt, cc_dt = _result_to_pair_record(
+        catalog = [
+            _DummyEvent('A'),
+            _DummyEvent('B'),
+            _DummyEvent('C'),
+        ]
+        state = {
+            'scan_id': 1,
+            'window_pair_count': 0,
+            'waveform_fetch_time': 0.0,
+            'crosscorr_time': 0.0,
+            'window_fetch_time': 0.0,
+            'window_crosscorr_time': 0.0,
+        }
+        total_analyzed = [0]
+        batch_of_pairs = []
+        with patch.object(
+            WORKERS_MODULE, 'update_noninteractive_progress',
+        ), patch.object(WORKERS_MODULE.logger, 'warning') as warning, \
+                patch.object(WORKERS_MODULE.logger, 'debug') as debug:
+            _handle_block_result(
+                payload,
                 catalog,
-                result,
+                MagicMock(),
+                total_analyzed,
+                state,
+                False,
+                None,
+                batch_of_pairs,
             )
-        self.assertEqual(pair_record.trace_id, 'WI.TDBA.00.HHZ')
-        self.assertEqual(fetch_dt, 0.0)
-        self.assertEqual(cc_dt, 0.0)
-        messages = [call.args[0] for call in warning.call_args_list]
-        self.assertIn('worker warning one', messages[0])
-        self.assertIn('worker failure detail', messages[1])
+        self.assertEqual(total_analyzed, [2])
+        self.assertEqual(len(batch_of_pairs), 2)
+        warnings = [call.args[0] for call in warning.call_args_list]
+        self.assertEqual(warnings, ['[rq:worker] unique worker warning one'])
+        debugs = [call.args[0] for call in debug.call_args_list]
+        self.assertEqual(debugs, ['unique worker failure detail 1'])
+        self.assertEqual(state['window_pair_count'], 2)
 
     def test_pair_processing_report_contains_benchmark_fields(self):
         """End report should include stable metrics for comparisons."""

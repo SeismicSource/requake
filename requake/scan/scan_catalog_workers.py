@@ -60,12 +60,20 @@ from .scan_catalog_helpers import (
 
 logger = logging.getLogger('scan_catalog')
 
-MIN_PENDING_FUTURES = 32
-MAX_PENDING_MULTIPLIER = 2
+MIN_PENDING_FUTURES = 8
+PENDING_FUTURES_PER_WORKER = 1
 MIN_WORKER_CACHE_SIZE = 2
-# Recycle workers every ~500K pairs to limit memory fragmentation.
-# At ~1,500 pairs/s this resets the pool roughly every 5–6 minutes.
-WORKER_RECYCLE_CHUNK_SIZE = 500_000
+# Pairs handed to a worker in one task.  The pairs of a task are a
+# contiguous slice of the pair list, so a task spans several groups of
+# pairs sharing their first event.  Without that, every neighbourhood is
+# scattered over all the workers and no cache can hold it: at 128 workers
+# a worker only sees 1/128 of each neighbourhood.
+PAIRS_PER_TASK = 200_000
+# Recycle the worker pool after this many pairs.  A recycle makes the
+# pool wait for the tasks already dispatched, which costs a whole
+# PAIRS_PER_TASK, while the per-worker caches are bounded: keep one pool
+# for the whole scan (0 disables the recycling).
+WORKER_RECYCLE_CHUNK_SIZE = 0
 
 _WORKER_WAVEFORM_PAIR = None
 _WORKER_CATALOG = None
@@ -278,16 +286,16 @@ def _process_pair(pair, waveform_pair):
     ), waveform_fetch_dt, crosscorr_dt
 
 
-def _worker_process_pair(idx_pair):
-    """Process one pair index in a worker and return a compact payload."""
-    root_logger = logging.getLogger()
-    capture_handler = _WorkerLogCaptureHandler()
-    root_logger.addHandler(capture_handler)
-    idx1 = idx2 = None
-    pair = None
+_RESULT_OK = 0
+_RESULT_NO_WAVEFORM = 1
+_RESULT_ERROR = 2
+_EMPTY_MESSAGE = ''
+
+
+def _worker_process_pair(idx1, idx2):
+    """Process one pair in a worker and return a compact result tuple."""
+    pair = (_WORKER_CATALOG[idx1], _WORKER_CATALOG[idx2])
     try:
-        idx1, idx2 = idx_pair
-        pair = (_WORKER_CATALOG[idx1], _WORKER_CATALOG[idx2])
         pair_out, fetch_dt, crosscorr_dt = _process_pair(
             pair,
             _WORKER_WAVEFORM_PAIR,
@@ -297,100 +305,111 @@ def _worker_process_pair(idx_pair):
             _WORKER_DIAGNOSTICS.record_fetch(fetch_dt)
             _WORKER_DIAGNOSTICS.record_correlation(crosscorr_dt)
             _WORKER_DIAGNOSTICS.maybe_log()
-        return {
-            'status': 'ok',
-            'idx1': idx1,
-            'idx2': idx2,
-            'worker_pid': os.getpid(),
-            'rss_mb': get_memory_mb(fast=True),
-            'trace_id': pair_out.trace_id,
-            'lag_samples': pair_out.lag_samples,
-            'cc_max': pair_out.cc_max,
-            'sampling_rate_hz': pair_out.sampling_rate_hz,
-            'fetch_dt': fetch_dt,
-            'crosscorr_dt': crosscorr_dt,
-            'worker_messages': tuple(capture_handler.messages),
-            'worker_cache_stats': _WORKER_WAVEFORM_PAIR.get_cache_stats(),
-        }
+        return (
+            _RESULT_OK,
+            idx1,
+            idx2,
+            pair_out.trace_id,
+            pair_out.lag_samples,
+            pair_out.cc_max,
+            pair_out.sampling_rate_hz,
+            fetch_dt,
+            crosscorr_dt,
+            _EMPTY_MESSAGE,
+        )
     except NoWaveformError as err:
-        return {
-            'status': 'no_waveform',
-            'idx1': idx1,
-            'idx2': idx2,
-            'worker_pid': os.getpid(),
-            'rss_mb': get_memory_mb(fast=True),
-            'trace_id': pair[0].trace_id if pair is not None else None,
-            'message': _safe_exception_message(err),
-            'fetch_dt': 0.0,
-            'crosscorr_dt': 0.0,
-            'worker_messages': tuple(capture_handler.messages),
-            'worker_cache_stats': _WORKER_WAVEFORM_PAIR.get_cache_stats(),
-        }
+        return (
+            _RESULT_NO_WAVEFORM,
+            idx1,
+            idx2,
+            pair[0].trace_id,
+            None,
+            None,
+            None,
+            0.0,
+            0.0,
+            _safe_exception_message(err),
+        )
     except BaseException as err:  # pylint: disable=broad-except
-        return {
-            'status': 'error',
-            'idx1': idx1,
-            'idx2': idx2,
-            'worker_pid': os.getpid(),
-            'rss_mb': get_memory_mb(fast=True),
-            'trace_id': pair[0].trace_id if pair is not None else None,
-            'message': (
-                f'{type(err).__name__}: {_safe_exception_message(err)}'
-            ),
-            'traceback': traceback.format_exc(),
-            'fetch_dt': 0.0,
-            'crosscorr_dt': 0.0,
-            'worker_messages': tuple(capture_handler.messages),
-            'worker_cache_stats': _WORKER_WAVEFORM_PAIR.get_cache_stats(),
-        }
+        message = f'{type(err).__name__}: {_safe_exception_message(err)}'
+        logger.warning(
+            f'[rq:worker] Error while processing pair '
+            f'({pair[0].evid}, {pair[1].evid}): {message}'
+        )
+        logger.debug(
+            f'[rq:worker] Worker traceback: {traceback.format_exc()}'
+        )
+        return (
+            _RESULT_ERROR,
+            idx1,
+            idx2,
+            pair[0].trace_id,
+            None,
+            None,
+            None,
+            0.0,
+            0.0,
+            message,
+        )
+
+
+def _worker_process_pairs(idx_pairs):
+    """Process a contiguous block of pair indices in a worker."""
+    root_logger = logging.getLogger()
+    capture_handler = _WorkerLogCaptureHandler()
+    root_logger.addHandler(capture_handler)
+    try:
+        results = [
+            _worker_process_pair(idx1, idx2) for idx1, idx2 in idx_pairs
+        ]
     finally:
         root_logger.removeHandler(capture_handler)
+    return {
+        'results': results,
+        'worker_pid': os.getpid(),
+        'rss_mb': get_memory_mb(fast=True),
+        'worker_messages': tuple(capture_handler.messages),
+        'worker_cache_stats': _WORKER_WAVEFORM_PAIR.get_cache_stats(),
+    }
+
+
+def _iter_pair_blocks(pair_indices, block_size=PAIRS_PER_TASK):
+    """Yield contiguous blocks of pair indices of at most block_size."""
+    for start in range(0, len(pair_indices), block_size):
+        yield pair_indices[start:start + block_size]
 
 
 def _max_pending_futures(nprocs):
-    """Return bounded number of in-flight futures."""
-    return max(MIN_PENDING_FUTURES, MAX_PENDING_MULTIPLIER * nprocs)
+    """Return the bounded number of in-flight pair blocks."""
+    return max(
+        MIN_PENDING_FUTURES,
+        PENDING_FUTURES_PER_WORKER * nprocs,
+    )
 
 
 def _result_to_pair_record(catalog, result):
-    """Convert worker payload to PairRecord and timings."""
-    idx1 = result['idx1']
-    idx2 = result['idx2']
-    fetch_dt = result['fetch_dt']
-    crosscorr_dt = result['crosscorr_dt']
-    if result['status'] == 'ok':
+    """Convert a worker result tuple to PairRecord and timings."""
+    (status, idx1, idx2, trace_id, lag_samples, cc_max,
+     sampling_rate_hz, fetch_dt, crosscorr_dt, message) = result
+    if status == _RESULT_OK:
         pair_record = PairRecord(
             catalog[idx1],
             catalog[idx2],
-            result['trace_id'],
-            result['lag_samples'],
-            result['cc_max'],
-            result['sampling_rate_hz'],
+            trace_id,
+            lag_samples,
+            cc_max,
+            sampling_rate_hz,
         )
         return pair_record, fetch_dt, crosscorr_dt
-    seen_messages = set()
-    for message in result.get('worker_messages', ()):
-        if message in seen_messages:
-            continue
-        seen_messages.add(message)
-        logger.warning(f'[rq:worker] {message}')
-    msg = result.get('message', '')
-    if msg and msg not in seen_messages:
-        if result.get('status') == 'error':
-            logger.warning(
-                f'[rq:worker] Worker error while processing pair: {msg}',
-            )
-            worker_tb = result.get(
-                'traceback', ''
-            ).strip().replace('\n', ' | ')
-            if worker_tb:
-                logger.debug(f'[rq:worker] Worker traceback: {worker_tb}')
+    if message:
+        if status == _RESULT_ERROR:
+            logger.warning(f'[rq:worker] {message}')
         else:
-            logger.debug(msg)
+            log_once(logger, 'debug', message)
     pair_record = PairRecord(
         catalog[idx1],
         catalog[idx2],
-        result['trace_id'],
+        trace_id,
         None,
         None,
     )
@@ -475,21 +494,16 @@ def _process_candidate_pair(pair, waveform_pair, batch_of_pairs, state):
         _flush_pair_batch_if_needed(batch_of_pairs, state['scan_id'])
 
 
-def _handle_future_result(
+def _handle_one_result(
     result,
     catalog,
     cache_stats,
     total_analyzed,
     state,
     show_pbar,
-    pbar,
     batch_of_pairs,
 ):
-    """Update counters and batch from a single completed future."""
-    cache_stats.update_from_result(result)
-    total_analyzed[0] += 1
-    if pbar is not None:
-        pbar.update()
+    """Update counters and batch from one pair result tuple."""
     pair_record, fetch_dt, crosscorr_dt = _result_to_pair_record(
         catalog, result,
     )
@@ -500,9 +514,39 @@ def _handle_future_result(
     state['window_crosscorr_time'] += crosscorr_dt
     batch_of_pairs.append(pair_record)
     _flush_pair_batch_if_needed(batch_of_pairs, state['scan_id'])
+    total_analyzed[0] += 1
     update_noninteractive_progress(
         state, cache_stats, show_pbar, total_analyzed[0],
     )
+
+
+def _handle_block_result(
+    payload,
+    catalog,
+    cache_stats,
+    total_analyzed,
+    state,
+    show_pbar,
+    pbar,
+    batch_of_pairs,
+):
+    """Update counters and batch from a completed block of pairs."""
+    cache_stats.update_from_result(payload)
+    for message in payload.get('worker_messages', ()):
+        log_once(logger, 'warning', f'[rq:worker] {message}')
+    results = payload['results']
+    for result in results:
+        _handle_one_result(
+            result,
+            catalog,
+            cache_stats,
+            total_analyzed,
+            state,
+            show_pbar,
+            batch_of_pairs,
+        )
+    if pbar is not None:
+        pbar.update(len(results))
 
 
 def _drain_pending_futures(
@@ -515,12 +559,12 @@ def _drain_pending_futures(
     pbar,
     batch_of_pairs,
 ):
-    """Drain all remaining pending futures before recycling the pool."""
+    """Drain all remaining pending futures before closing the pool."""
     while pending:
         wait_for_sigint_pause()
         done, pending = wait(pending, return_when=FIRST_COMPLETED)
         for future in done:
-            _handle_future_result(
+            _handle_block_result(
                 future.result(),
                 catalog,
                 cache_stats,
@@ -532,18 +576,16 @@ def _drain_pending_futures(
             )
 
 
-def _record_slow_task(result, task_duration, detector):
-    """Feed task duration into the slow-task detector if active."""
+def _record_slow_task(payload, task_duration, detector):
+    """Feed the per-pair duration of a block into the detector."""
     if detector is None:
         return
-    idx1 = result.get('idx1')
-    idx2 = result.get('idx2')
-    pair_id = (
-        f'{idx1},{idx2}'
-        if idx1 is not None and idx2 is not None
-        else None
-    )
-    detector.record(task_duration, pair_id)
+    results = payload.get('results') or ()
+    if not results:
+        return
+    idx1 = results[0][1]
+    idx2 = results[0][2]
+    detector.record(task_duration / len(results), f'{idx1},{idx2}')
 
 
 def _handle_done_futures(
@@ -565,12 +607,12 @@ def _handle_done_futures(
     for future in done:
         wait_for_sigint_pause()
         t_result = time.monotonic()
-        result = future.result()
+        payload = future.result()
         _record_slow_task(
-            result, t_result - t_before_wait, slow_task_detector,
+            payload, t_result - t_before_wait, slow_task_detector,
         )
-        _handle_future_result(
-            result, catalog, cache_stats, total_analyzed,
+        _handle_block_result(
+            payload, catalog, cache_stats, total_analyzed,
             state, show_pbar, pbar, batch_of_pairs,
         )
         if total_analyzed[0] - _handle_done_futures.chunk_start >= (
@@ -582,10 +624,10 @@ def _handle_done_futures(
             )
             return True
         try:
-            idx_pair = next(valid_pair_idx_iter)
+            idx_block = next(valid_pair_idx_iter)
         except StopIteration:
             continue
-        pending.add(executor.submit(_worker_process_pair, idx_pair))
+        pending.add(executor.submit(_worker_process_pairs, idx_block))
     return False
 
 
@@ -594,10 +636,10 @@ def _fill_initial_pending(executor, valid_pair_idx_iter, max_pending):
     pending = set()
     while len(pending) < max_pending:
         try:
-            idx_pair = next(valid_pair_idx_iter)
+            idx_block = next(valid_pair_idx_iter)
         except StopIteration:
             break
-        pending.add(executor.submit(_worker_process_pair, idx_pair))
+        pending.add(executor.submit(_worker_process_pairs, idx_block))
     return pending
 
 
@@ -724,19 +766,24 @@ def _process_valid_pair_indices_parallel(
     show_pbar,
     pbar,
 ):
-    """Process valid pair indices, recycling workers after each chunk."""
+    """Process valid pair indices with a pool of workers."""
     nprocs = state['nprocs']
     worker_cache_size = _effective_worker_cache_size(nprocs)
     logger.info(
         f'[rq:scan] Using parallel pair processing: '
         f'workers={nprocs:n}, worker_cache_size={worker_cache_size:n}, '
-        f'recycle every {WORKER_RECYCLE_CHUNK_SIZE:n} pairs'
+        f'pairs per task={PAIRS_PER_TASK:n}'
     )
     cache_stats = _ParallelCacheStatsCollector()
     batch_of_pairs = []
     total_analyzed = [0]
     cfg_dict = to_picklable_config_dict(config)
-    pair_iter = iter(valid_pair_idx)
+    pair_iter = iter(_iter_pair_blocks(valid_pair_idx))
+    chunk_size = (
+        WORKER_RECYCLE_CHUNK_SIZE
+        if WORKER_RECYCLE_CHUNK_SIZE > 0
+        else npairs + 1
+    )
     chunk = 0
     done = False
 
@@ -748,7 +795,7 @@ def _process_valid_pair_indices_parallel(
         cache_stats.start_pool()
         chunk_batch, done = _process_pair_chunk(
             pair_iter,
-            WORKER_RECYCLE_CHUNK_SIZE,
+            chunk_size,
             nprocs,
             cfg_dict,
             catalog,
