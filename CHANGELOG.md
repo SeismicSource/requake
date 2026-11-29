@@ -26,6 +26,10 @@ Copyright (c) 2021-2026 Claudio Satriano <satriano@ipgp.fr>
 - ``scan catalog`` can copy the waveform cache into a node-local
   directory (``catalog_waveform_disk_cache_stage_dir``), merge back the
   rows it writes and remove the copy.
+- Worker processes no longer contact the FDSN services when they start:
+  the clients are created on the first download.  A large scan made one
+  service lookup per worker at every pool recycle, and an unreachable
+  service aborted the whole run.
 - ``wfcache prefetch`` can now run as several instances on the same
   output directory: each instance claims the windows it downloads, so
   no window is downloaded twice.

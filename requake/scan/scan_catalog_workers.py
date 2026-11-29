@@ -184,22 +184,21 @@ def _effective_worker_cache_size(nprocs):
 
 
 def _connect_worker_clients():
-    """Create process-local clients for worker processes."""
-    if config.station_metadata_path is None:
-        from obspy.clients.fdsn import Client as FDSNClient
+    """
+    Prepare the process-local clients of a worker.
 
-        config.station_client = FDSNClient(config.fdsn_station_url)
+    The FDSN clients are created on first use, not here.  Creating them
+    in every worker of every recycled pool makes each worker discover the
+    service at startup: that is wasted work when the waveforms come from
+    the cache, and it aborts the scan when the service is unreachable.
+    """
+    config.station_client = None
     if config.sds_data_path is not None:
         from obspy.clients.filesystem.sds import Client as SDSClient
 
         config.dataselect_client = SDSClient(config.sds_data_path)
-        return
-    if config.event_data_path is not None:
+    else:
         config.dataselect_client = None
-        return
-    from obspy.clients.fdsn import Client as FDSNClient
-
-    config.dataselect_client = FDSNClient(config.fdsn_dataselect_url)
 
 
 def _silence_worker_console_logging():
