@@ -22,6 +22,7 @@ from ..config import config
 from .storage import (
     get_waveform_cache_db_path,
     reset_waveform_cache_path,
+    set_cache_staged,
 )
 
 logger = logging.getLogger(__name__.rsplit('.', maxsplit=1)[-1])
@@ -93,6 +94,28 @@ def _copy_cache(source, staged):
     shutil.copyfile(source, staged)
     if wal.exists():
         shutil.copyfile(wal, f'{staged}-wal')
+    _checkpoint_copy(staged)
+
+
+def _checkpoint_copy(staged):
+    """
+    Fold the journal of a staged copy into the copy itself.
+
+    The scan reads the copy without locking, and a reader in that mode
+    ignores the journal: whatever is left in it has to reach the copy
+    before the workers open it.
+    """
+    try:
+        conn = sqlite3.connect(str(staged))
+        try:
+            conn.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+            conn.commit()
+        finally:
+            conn.close()
+    except sqlite3.Error as err:
+        logger.warning(
+            f'[rq:wfcache] Cannot checkpoint the staged cache: {err}'
+        )
 
 
 def stage_cache_for_scan():
@@ -136,6 +159,7 @@ def stage_cache_for_scan():
         return None
     config['catalog_waveform_disk_cache_path'] = str(staged_path)
     reset_waveform_cache_path()
+    set_cache_staged(True)
     logger.info(
         f'[rq:wfcache] Waveform cache staged in {staged_path} '
         f'({_format_size(staged_path.stat().st_size)})'

@@ -71,6 +71,9 @@ Copyright (c) 2021-2026 Claudio Satriano <satriano@ipgp.fr>
   pairs, so the waveforms of a neighbourhood reach the same worker and
   are found in its cache.  With one pair per task, workers spent most of
   their time fetching and the inter-process overhead capped the scan.
+- A scan reading a staged waveform cache no longer takes a SQLite read
+  lock for every lookup, since the copy is private and nothing writes
+  it: the workers no longer queue on the cache on a busy node.
 
 ## [0.8.5] - 2026-11-09
 

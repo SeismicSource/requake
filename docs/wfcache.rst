@@ -46,6 +46,13 @@ into the cache, and the copy is removed.  The merge only copies the
 rows created during the run, so it stays cheap however large the cache
 is.
 
+The copy is private to the node, so a scan that cannot download
+waveforms — the case of ``catalog_waveform_require_prefetch = True`` —
+reads it without taking a read lock at all.  Every worker then reads
+the cache at full speed instead of queueing behind the others, which
+matters when a scan of several billion pairs runs on a node with a
+hundred workers.
+
 .. note::
 
    The staging directory must have room for the cache, and the copy is

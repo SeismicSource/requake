@@ -24,6 +24,7 @@ import numpy as np
 from obspy import Stream, UTCDateTime, read
 
 from ..config import config
+from ..config.utils import log_once
 from ..database.db import execute_with_retry
 
 logger = logging.getLogger(__name__.rsplit('.', maxsplit=1)[-1])
@@ -100,6 +101,10 @@ WAVEFORM_CACHE_SCHEMA = [
 _CACHE_CONN = None
 _CACHE_CONN_PATH = None
 _CACHE_CONN_PID = None
+# The cache is a private copy of the prefetched one when the scan staged
+# it, and a private copy can be read without SQLite locking.
+_CACHE_IS_STAGED = False
+_CACHE_READ_ONLY = False
 _CACHE_SCHEMA_VERIFIED = set()
 _CACHE_BATCH_ACTIVE = False
 # Cached return value of _failure_limits() for this process.
@@ -124,6 +129,55 @@ _CACHE_META_MEMO_MAX = 1000
 _FAILURE_CHECK_MEMO = {}
 _FAILURE_CHECK_TTL_S = 60.0
 _FAILURE_CHECK_MAX_ENTRIES = 20000
+
+
+def _log_read_only_once():
+    """Explain once why the cache is not written."""
+    log_once(
+        logger, 'debug',
+        'The waveform cache is read without locking: the scan does not '
+        'write it',
+    )
+
+
+def set_cache_staged(staged=True):
+    """
+    Record whether the cache is a private copy of the prefetched one.
+
+    :param staged: True when the scan staged the cache on local storage
+    :type staged: bool
+    """
+    global _CACHE_IS_STAGED  # pylint: disable=global-statement
+    _CACHE_IS_STAGED = bool(staged)
+
+
+def is_cache_staged():
+    """Return True when the cache is a private copy of the prefetched one."""
+    return _CACHE_IS_STAGED
+
+
+def set_cache_read_only(read_only=True):
+    """
+    Open the cache without locking, and refuse to write it.
+
+    A staged cache cannot change while the scan runs, so SQLite can open
+    it with ``immutable=1``: no read lock, no shared-memory file, and a
+    hundred processes can read it at once instead of queueing on the
+    lock that a read takes.
+
+    :param read_only: True to read the cache without locking
+    :type read_only: bool
+    """
+    global _CACHE_READ_ONLY  # pylint: disable=global-statement
+    if _CACHE_READ_ONLY == bool(read_only):
+        return
+    _CACHE_READ_ONLY = bool(read_only)
+    _close_cached_connection()
+
+
+def is_cache_read_only():
+    """Return True when the cache is opened without locking."""
+    return _CACHE_READ_ONLY
 
 
 def _claim_owner_token():
@@ -277,6 +331,14 @@ def _cache_file_exists(cache_path):
 
 def _connect_cache_db(cache_path):
     """Open a SQLite connection with conservative tuning."""
+    if _CACHE_READ_ONLY:
+        conn = sqlite3.connect(
+            f'file:{cache_path}?mode=ro&immutable=1',
+            uri=True,
+            timeout=30.0,
+        )
+        conn.row_factory = sqlite3.Row
+        return conn
     conn = sqlite3.connect(str(cache_path), timeout=30.0)
     conn.row_factory = sqlite3.Row
     conn.execute('PRAGMA busy_timeout=30000')
@@ -497,6 +559,9 @@ def is_waveform_cached(evid, trace_id, starttime, endtime):
 
 def write_waveform_to_cache(evid, trace_id, starttime, endtime, tr):
     """Write one waveform window to SQLite cache."""
+    if _CACHE_READ_ONLY:
+        _log_read_only_once()
+        return False
     cache_path = get_waveform_cache_db_path()
     if cache_path is None:
         return False
@@ -1001,6 +1066,9 @@ def should_skip_waveform_download(evid, trace_id, starttime, endtime):
 
 def register_waveform_failure(evid, trace_id, starttime, endtime, error):
     """Persist one waveform download failure with backoff."""
+    if _CACHE_READ_ONLY:
+        _log_read_only_once()
+        return
     cache_path = get_waveform_cache_db_path()
     if cache_path is None:
         return
@@ -1070,6 +1138,9 @@ def register_waveform_failure(evid, trace_id, starttime, endtime, error):
 
 def clear_waveform_failure(evid, trace_id, starttime, endtime):
     """Remove waveform failure state for one cache key."""
+    if _CACHE_READ_ONLY:
+        _log_read_only_once()
+        return
     cache_path = get_waveform_cache_db_path()
     if cache_path is None or not _cache_file_exists(cache_path):
         return

@@ -32,6 +32,7 @@ from ..database.pairs import (
     close_pair_write_connection,
     write_pair_records,
 )
+from ..wfcache.storage import is_cache_staged, set_cache_read_only
 from ..waveforms import (
     MetadataMismatchError,
     NoMetadataError,
@@ -233,6 +234,21 @@ def _effective_worker_cache_size(nprocs):
     return max(MIN_WORKER_CACHE_SIZE, global_cache_size // max(nprocs, 1))
 
 
+def _set_cache_read_only():
+    """
+    Read the staged cache without locking when nothing can write it.
+
+    A staged cache is a private copy, so its readers do not have to
+    queue on a lock: SQLite can open it with ``immutable=1``.  A scan
+    that may download waveforms writes the cache and must keep locking.
+    """
+    set_cache_read_only(
+        is_cache_staged()
+        and bool(getattr(
+            config, 'catalog_waveform_require_prefetch', False))
+    )
+
+
 def _connect_worker_clients():
     """
     Prepare the process-local clients of a worker.
@@ -243,6 +259,7 @@ def _connect_worker_clients():
     the cache, and it aborts the scan when the service is unreachable.
     """
     config.station_client = None
+    _set_cache_read_only()
     if config.sds_data_path is not None:
         from obspy.clients.filesystem.sds import Client as SDSClient
 
@@ -1149,6 +1166,7 @@ def process_valid_pair_indices(
             start_index=start_index,
             cursor=cursor,
         )
+    _set_cache_read_only()
     waveform_pair = WaveformPair()
     _use_processed_cache(_effective_worker_cache_size(1))
     batch_of_pairs = []
