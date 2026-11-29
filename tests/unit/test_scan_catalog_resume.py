@@ -41,6 +41,7 @@ from requake.scan.scan_catalog_workers import (
     process_valid_pair_indices,
     _handle_block_result,
     _iter_pair_blocks,
+    _pairs_per_task,
     _silence_worker_console_logging,
 )
 
@@ -491,6 +492,13 @@ class TestScanCatalogResume(unittest.TestCase):
         self.assertEqual(results[1][:3], (
             WORKERS_MODULE._RESULT_OK, 1, 2,
         ))
+
+    def test_pairs_per_task_balances_small_scans(self):
+        """A short pair list still gives each worker several tasks."""
+        self.assertEqual(_pairs_per_task(9_578_329_698, 128), 200_000)
+        self.assertEqual(_pairs_per_task(1_000_000, 128), 1_953)
+        self.assertEqual(_pairs_per_task(10, 4), 1_000)
+        self.assertEqual(_pairs_per_task(0, 8), 1_000)
 
     def test_iter_pair_blocks_is_contiguous(self):
         """Task blocks should be contiguous slices covering every pair."""

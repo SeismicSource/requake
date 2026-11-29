@@ -69,6 +69,10 @@ MIN_WORKER_CACHE_SIZE = 2
 # scattered over all the workers and no cache can hold it: at 128 workers
 # a worker only sees 1/128 of each neighbourhood.
 PAIRS_PER_TASK = 200_000
+# A small scan still has to keep every worker busy, so the block shrinks
+# when the pair list is too short to give each worker a few blocks.
+MIN_PAIRS_PER_TASK = 1_000
+BLOCKS_PER_WORKER = 4
 # Recycle the worker pool after this many pairs.  A recycle makes the
 # pool wait for the tasks already dispatched, which costs a whole
 # PAIRS_PER_TASK, while the per-worker caches are bounded: keep one pool
@@ -371,6 +375,12 @@ def _worker_process_pairs(idx_pairs):
         'worker_messages': tuple(capture_handler.messages),
         'worker_cache_stats': _WORKER_WAVEFORM_PAIR.get_cache_stats(),
     }
+
+
+def _pairs_per_task(npairs, nprocs):
+    """Return the number of pairs to hand a worker in one task."""
+    balanced = npairs // (BLOCKS_PER_WORKER * max(nprocs, 1))
+    return min(PAIRS_PER_TASK, max(MIN_PAIRS_PER_TASK, balanced))
 
 
 def _iter_pair_blocks(pair_indices, block_size=PAIRS_PER_TASK):
@@ -769,16 +779,17 @@ def _process_valid_pair_indices_parallel(
     """Process valid pair indices with a pool of workers."""
     nprocs = state['nprocs']
     worker_cache_size = _effective_worker_cache_size(nprocs)
+    block_size = _pairs_per_task(npairs, nprocs)
     logger.info(
         f'[rq:scan] Using parallel pair processing: '
         f'workers={nprocs:n}, worker_cache_size={worker_cache_size:n}, '
-        f'pairs per task={PAIRS_PER_TASK:n}'
+        f'pairs per task={block_size:n}'
     )
     cache_stats = _ParallelCacheStatsCollector()
     batch_of_pairs = []
     total_analyzed = [0]
     cfg_dict = to_picklable_config_dict(config)
-    pair_iter = iter(_iter_pair_blocks(valid_pair_idx))
+    pair_iter = iter(_iter_pair_blocks(valid_pair_idx, block_size))
     chunk_size = (
         WORKER_RECYCLE_CHUNK_SIZE
         if WORKER_RECYCLE_CHUNK_SIZE > 0
