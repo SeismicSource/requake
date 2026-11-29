@@ -236,6 +236,12 @@ def _silence_worker_console_logging():
     root_logger.setLevel(logging.INFO)
 
 
+def _use_processed_cache(max_size):
+    """Keep the filtered traces of this process in a bounded cache."""
+    global _WORKER_PROCESSED
+    _WORKER_PROCESSED = _ProcessedTraceCache(max_size)
+
+
 def _worker_initializer(cfg_dict, catalog, worker_cache_size):
     """Initialize process-local worker state."""
     global _WORKER_WAVEFORM_PAIR
@@ -950,6 +956,7 @@ def process_valid_pair_indices(
             pbar,
         )
     waveform_pair = WaveformPair()
+    _use_processed_cache(_effective_worker_cache_size(1))
     batch_of_pairs = []
     analyzed_pairs = 0
     for processed, (idx1, idx2) in enumerate(valid_pair_idx, start=1):

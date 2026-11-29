@@ -40,6 +40,7 @@ Copyright (c) 2021-2026 Claudio Satriano <satriano@ipgp.fr>
 - Cross-correlation no longer demeans, tapers and filters each trace
   for every pair: a worker keeps the filtered traces of the events it
   sees and reuses them, which nearly halves the time spent per pair.
+  Serial scans use the same cache.
 - The waveform cache copy on node-local storage is now named after the
   process that made it, so two scans running on the same node no longer
   share the copy; the scan also removes the copies left behind by
