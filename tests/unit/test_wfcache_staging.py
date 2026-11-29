@@ -10,18 +10,23 @@ Unit tests for staging the waveform cache on node-local storage.
     (https://www.gnu.org/licenses/gpl-3.0-standalone.html)
 """
 
+import os
 import sqlite3
 import tempfile
 import unittest
 from argparse import Namespace
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 from obspy import Trace, UTCDateTime
 
 from requake.config import config
 from requake.wfcache import storage as storage_mod
+from requake.wfcache import staging as staging_mod
 from requake.wfcache.staging import (
+    _prune_stale_copies,
+    _staged_path,
     merge_staged_cache,
     stage_cache_for_scan,
 )
@@ -148,6 +153,43 @@ class TestCacheStaging(unittest.TestCase):
         self.assertEqual(_row_count(canonical, 'waveform_cache'), 2)
         self.assertEqual(_row_count(canonical, 'waveform_failures'), 2)
         self.assertFalse(Path(staging.staged_path).exists())
+
+
+class TestStagedCopyName(unittest.TestCase):
+    """The staged copy must be private to the process that made it."""
+
+    def test_staged_path_carries_the_pid(self):
+        """Two scans on the same node must not stage to the same file."""
+        path = _staged_path('/dev/shm')
+        self.assertEqual(str(path.parent), '/dev/shm')
+        self.assertEqual(
+            path.name, f'waveform_cache_{os.getpid()}.sqlite')
+
+    def test_prune_removes_dead_copies(self):
+        """A copy left by a process that is gone is removed."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            dead = Path(tmpdir) / 'waveform_cache_424242.sqlite'
+            dead.write_bytes(b'x')
+            dead_wal = Path(f'{dead}-wal')
+            dead_wal.write_bytes(b'x')
+            with patch.object(
+                staging_mod.os, 'kill', side_effect=ProcessLookupError,
+            ):
+                _prune_stale_copies(tmpdir)
+            self.assertFalse(dead.exists())
+            self.assertFalse(dead_wal.exists())
+
+    def test_prune_keeps_copies_of_live_processes(self):
+        """A copy of a running process is kept, including our own."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            alive = Path(tmpdir) / 'waveform_cache_515151.sqlite'
+            alive.write_bytes(b'x')
+            mine = _staged_path(tmpdir)
+            mine.write_bytes(b'x')
+            with patch.object(staging_mod.os, 'kill', return_value=None):
+                _prune_stale_copies(tmpdir)
+            self.assertTrue(alive.exists())
+            self.assertTrue(mine.exists())
 
 
 if __name__ == '__main__':

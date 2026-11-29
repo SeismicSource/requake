@@ -10,6 +10,7 @@ Staging of the waveform cache on node-local storage.
     (https://www.gnu.org/licenses/gpl-3.0-standalone.html)
 """
 import logging
+import os
 import shutil
 import sqlite3
 import time
@@ -25,7 +26,10 @@ from .storage import (
 
 logger = logging.getLogger(__name__.rsplit('.', maxsplit=1)[-1])
 
-STAGED_FILENAME = 'waveform_cache.sqlite'
+# The staging directory may be node-local and shared by the jobs running
+# on the node, so the name of the copy carries the process that made it.
+STAGED_PREFIX = 'waveform_cache_'
+STAGED_SUFFIX = '.sqlite'
 # Rows copied back to the shared cache per transaction.
 MERGE_BATCH_ROWS = 100
 
@@ -41,6 +45,34 @@ def _format_size(nbytes):
     if nbytes >= 1024 ** 2:
         return f'{nbytes / 1024 ** 2:.1f} MiB'
     return f'{nbytes / 1024:.0f} KiB'
+
+
+def _staged_path(stage_dir):
+    """Return the staging path owned by this process."""
+    return Path(str(stage_dir)) / (
+        f'{STAGED_PREFIX}{os.getpid()}{STAGED_SUFFIX}'
+    )
+
+
+def _prune_stale_copies(stage_dir):
+    """Remove the staged copies left by processes that no longer exist."""
+    pattern = f'{STAGED_PREFIX}*{STAGED_SUFFIX}'
+    for path in Path(str(stage_dir)).glob(pattern):
+        pid_text = path.name[len(STAGED_PREFIX):-len(STAGED_SUFFIX)]
+        try:
+            pid = int(pid_text)
+        except ValueError:
+            continue
+        if pid == os.getpid():
+            continue
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            for part in ('', '-wal', '-shm'):
+                with suppress(OSError):
+                    Path(f'{path}{part}').unlink()
+        except OSError:
+            continue
 
 
 def _copy_cache(source, staged):
@@ -81,7 +113,7 @@ def stage_cache_for_scan():
     if not stage_dir or canonical is None:
         return None
     canonical_path = Path(canonical)
-    staged_path = Path(str(stage_dir)) / STAGED_FILENAME
+    staged_path = _staged_path(stage_dir)
     with suppress(OSError):
         if staged_path.resolve() == canonical_path.resolve():
             return None
@@ -92,6 +124,7 @@ def stage_cache_for_scan():
         )
         return None
     since_ns = time.time_ns()
+    _prune_stale_copies(stage_dir)
     try:
         _copy_cache(canonical_path, staged_path)
     except OSError as err:
