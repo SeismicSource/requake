@@ -120,6 +120,7 @@ class _ParallelCacheStatsCollector:
         """Initialize the per-worker cache-stats registry."""
         self._stats_by_pid = {}
         self._pool_pids = set()
+        self._rss_by_pid = {}
 
     def start_pool(self):
         """Mark the start of a fresh worker pool."""
@@ -133,6 +134,9 @@ class _ParallelCacheStatsCollector:
             return
         self._stats_by_pid[worker_pid] = stats
         self._pool_pids.add(worker_pid)
+        rss_mb = result.get('rss_mb')
+        if rss_mb is not None:
+            self._rss_by_pid[worker_pid] = rss_mb
 
     def get_cache_stats(self):
         """Return merged cache stats across all workers."""
@@ -160,6 +164,14 @@ class _ParallelCacheStatsCollector:
         # describe the workers that are alive now: workers of recycled
         # pools are gone, and adding up all of them reported a cache
         # size that no process ever had.
+        live_rss = [
+            self._rss_by_pid[pid]
+            for pid in self._pool_pids
+            if pid in self._rss_by_pid
+        ]
+        if live_rss:
+            totals['worker_rss_max_mb'] = max(live_rss)
+            totals['worker_rss_total_gb'] = sum(live_rss) / 1024
         for key in ('trace_cache_size', 'max_trace_cache_size'):
             totals[key] = sum(
                 int(self._stats_by_pid[pid].get(key, 0))

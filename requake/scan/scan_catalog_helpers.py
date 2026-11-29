@@ -239,6 +239,12 @@ def log_cache_stats(waveform_pair):
             f'misses={s["processed_cache_misses"]:n}, '
             f'hit rate={s.get("processed_cache_hit_rate", 0.0):.1%}'
         )
+    if 'worker_rss_max_mb' in s:
+        logger.info(
+            f'[rq:mem] Worker memory: '
+            f'max={s["worker_rss_max_mb"] / 1024:.1f} GiB, '
+            f'total={s["worker_rss_total_gb"]:.1f} GiB'
+        )
     logger.info(
         f'[rq:cache] Disk cache stats: '
         f'hits={s["disk_cache_hits"]:n}, '

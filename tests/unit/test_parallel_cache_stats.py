@@ -47,6 +47,28 @@ class TestParallelCacheStats(unittest.TestCase):
         self.assertEqual(stats['trace_cache_size'], 7)
         self.assertEqual(stats['max_trace_cache_size'], 100)
 
+    def test_worker_memory_is_reported_for_live_workers(self):
+        """Worker memory should describe the pool that is running."""
+        collector = _ParallelCacheStatsCollector()
+        collector.start_pool()
+        collector.update_from_result(
+            {
+                'worker_pid': 11,
+                'rss_mb': 1024,
+                'worker_cache_stats': {'trace_cache_hits': 1},
+            }
+        )
+        collector.update_from_result(
+            {
+                'worker_pid': 12,
+                'rss_mb': 3072,
+                'worker_cache_stats': {'trace_cache_hits': 1},
+            }
+        )
+        stats = collector.get_cache_stats()
+        self.assertEqual(stats['worker_rss_max_mb'], 3072)
+        self.assertEqual(stats['worker_rss_total_gb'], 4.0)
+
 
 if __name__ == '__main__':
     unittest.main()
