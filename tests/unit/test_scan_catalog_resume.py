@@ -13,6 +13,7 @@ Unit tests for scan_catalog restart/continue controls.
 import sys
 import itertools
 import logging
+import re
 import unittest
 import importlib
 from types import SimpleNamespace
@@ -497,15 +498,20 @@ class TestScanCatalogResume(unittest.TestCase):
 
     def test_warns_when_the_cache_cannot_hold_a_group(self):
         """A cache smaller than a group of pairs must be reported."""
+        # Numbers without a thousands separator: the message formats
+        # them with the process locale.
         with patch.object(
-            PAIRS_MODULE, 'average_group_size', return_value=20_000.0,
+            PAIRS_MODULE, 'average_group_size', return_value=800.0,
         ), patch.object(WORKERS_MODULE.logger, 'warning') as warning:
-            WORKERS_MODULE._warn_if_cache_cannot_hold_a_group(20_000, 128)
+            WORKERS_MODULE._warn_if_cache_cannot_hold_a_group(500, 128)
         self.assertEqual(warning.call_count, 1)
         message = warning.call_args.args[0]
-        self.assertIn('20,000 pairs that share their first event', message)
-        self.assertIn('catalog_waveform_cache_size_parallel to 25,001',
-                      message)
+        self.assertIn('A worker cache of 500 traces is smaller', message)
+        match = re.search(r'parallel to ([\d.,]+)', message)
+        self.assertIsNotNone(match)
+        # The separator follows the process locale.
+        value = match[1].replace(',', '').replace('.', '')
+        self.assertEqual(value, '1001')
 
     def test_does_not_warn_when_the_cache_holds_a_group(self):
         """A cache larger than a group of pairs is fine."""
