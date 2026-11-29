@@ -37,6 +37,9 @@ Copyright (c) 2021-2026 Claudio Satriano <satriano@ipgp.fr>
   ``wfcache inspect`` reports the active claims.
 - Scan timings longer than a minute also show the equivalent minutes and
   hours, e.g. ``1553.1s (25m 53s)``.
+- Cross-correlation no longer demeans, tapers and filters each trace
+  for every pair: a worker keeps the filtered traces of the events it
+  sees and reuses them, which nearly halves the time spent per pair.
 - The waveform cache copy on node-local storage is now named after the
   process that made it, so two scans running on the same node no longer
   share the copy; the scan also removes the copies left behind by

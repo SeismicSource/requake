@@ -232,6 +232,13 @@ def log_cache_stats(waveform_pair):
         f'cache size={s["trace_cache_size"]:n}/'
         f'{s["max_trace_cache_size"]:n}'
     )
+    if 'processed_cache_hits' in s:
+        logger.info(
+            f'[rq:cache] Filtered-trace cache: '
+            f'hits={s["processed_cache_hits"]:n}, '
+            f'misses={s["processed_cache_misses"]:n}, '
+            f'hit rate={s.get("processed_cache_hit_rate", 0.0):.1%}'
+        )
     logger.info(
         f'[rq:cache] Disk cache stats: '
         f'hits={s["disk_cache_hits"]:n}, '

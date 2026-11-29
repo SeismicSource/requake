@@ -14,6 +14,7 @@ import os
 import signal
 import time
 import traceback
+from collections import OrderedDict
 from concurrent.futures.process import BrokenProcessPool
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 
@@ -36,6 +37,7 @@ from ..waveforms import (
     NoWaveformError,
     WaveformPair,
     cc_waveform_pair,
+    process_waveforms,
 )
 from .parallel_diagnostics import (
     ParallelWorkerDiagnostics,
@@ -82,6 +84,7 @@ WORKER_RECYCLE_CHUNK_SIZE = 0
 _WORKER_WAVEFORM_PAIR = None
 _WORKER_CATALOG = None
 _WORKER_DIAGNOSTICS = None
+_WORKER_PROCESSED = None
 
 
 def _safe_exception_message(err):
@@ -147,6 +150,8 @@ class _ParallelCacheStatsCollector:
             'disk_cache_writes': 0,
             'disk_cache_read_errors': 0,
             'disk_cache_write_errors': 0,
+            'processed_cache_hits': 0,
+            'processed_cache_misses': 0,
         }
         for stats in self._stats_by_pid.values():
             for key in totals:
@@ -161,6 +166,15 @@ class _ParallelCacheStatsCollector:
                 for pid in self._pool_pids
                 if pid in self._stats_by_pid
             )
+        processed_lookups = (
+            totals['processed_cache_hits']
+            + totals['processed_cache_misses']
+        )
+        totals['processed_cache_hit_rate'] = (
+            totals['processed_cache_hits'] / processed_lookups
+            if processed_lookups > 0
+            else 0.0
+        )
         trace_lookups = (
             totals['trace_cache_hits'] + totals['trace_cache_misses']
         )
@@ -227,6 +241,7 @@ def _worker_initializer(cfg_dict, catalog, worker_cache_size):
     global _WORKER_WAVEFORM_PAIR
     global _WORKER_CATALOG
     global _WORKER_DIAGNOSTICS
+    global _WORKER_PROCESSED
 
     _silence_worker_console_logging()
     signal.signal(signal.SIGINT, signal.SIG_IGN)
@@ -238,6 +253,7 @@ def _worker_initializer(cfg_dict, catalog, worker_cache_size):
     _WORKER_WAVEFORM_PAIR = WaveformPair()
     _WORKER_CATALOG = catalog
     _WORKER_DIAGNOSTICS = ParallelWorkerDiagnostics()
+    _WORKER_PROCESSED = _ProcessedTraceCache(worker_cache_size)
     parallel_log_sqlite_info()
 
 
@@ -265,7 +281,14 @@ def _process_pair(pair, waveform_pair):
     waveform_fetch_dt = time.monotonic() - t_fetch_start
     tr1, tr2 = pair_st.traces
     t_cc_start = time.monotonic()
-    lag, _, cc_max = cc_waveform_pair(tr1, tr2)
+    if _WORKER_PROCESSED is None:
+        lag, _, cc_max = cc_waveform_pair(tr1, tr2)
+    else:
+        lag, _, cc_max = cc_waveform_pair(
+            _WORKER_PROCESSED.get(pair[0], tr1),
+            _WORKER_PROCESSED.get(pair[1], tr2),
+            processed=True,
+        )
     crosscorr_dt = time.monotonic() - t_cc_start
     _fix_trace_id(tr1.stats)
     _fix_trace_id(tr2.stats)
@@ -288,6 +311,59 @@ def _process_pair(pair, waveform_pair):
         cc_max,
         float(tr1.stats.sampling_rate),
     ), waveform_fetch_dt, crosscorr_dt
+
+
+class _ProcessedTraceCache:
+    """
+    Cache of the demeaned and filtered traces of a worker.
+
+    Cross-correlation demeans, tapers and bandpass-filters both traces
+    of a pair, which costs more than the correlation itself.  A trace is
+    shared by all the pairs of its event, and the pairs of an event
+    reach the same worker, so the filtered copy is worth keeping.
+
+    A processed trace is only used for cross-correlation, never for
+    plots or alignment, so shrinking its data to single precision halves
+    the memory it adds to the worker.
+    """
+
+    def __init__(self, max_size):
+        self.max_size = max(int(max_size), 2)
+        self.hits = 0
+        self.misses = 0
+        self._traces = OrderedDict()
+
+    @staticmethod
+    def _key(event):
+        return f'{event.evid}_{event.trace_id}'
+
+    def get(self, event, trace):
+        """Return the filtered trace, computing it on a miss."""
+        key = self._key(event)
+        cached = self._traces.get(key)
+        if cached is not None:
+            self._traces.move_to_end(key)
+            self.hits += 1
+            return cached
+        self.misses += 1
+        processed = process_waveforms(trace)
+        processed.data = processed.data.astype('float32', copy=False)
+        self._traces[key] = processed
+        if len(self._traces) > self.max_size:
+            self._traces.popitem(last=False)
+        return processed
+
+    def get_cache_stats(self):
+        """Return the hit/miss counters of this cache."""
+        lookups = self.hits + self.misses
+        return {
+            'processed_cache_hits': self.hits,
+            'processed_cache_misses': self.misses,
+            'processed_cache_hit_rate': (
+                self.hits / lookups if lookups else 0.0
+            ),
+            'processed_cache_size': len(self._traces),
+        }
 
 
 _RESULT_OK = 0
@@ -368,12 +444,15 @@ def _worker_process_pairs(idx_pairs):
         ]
     finally:
         root_logger.removeHandler(capture_handler)
+    cache_stats = _WORKER_WAVEFORM_PAIR.get_cache_stats()
+    if _WORKER_PROCESSED is not None:
+        cache_stats.update(_WORKER_PROCESSED.get_cache_stats())
     return {
         'results': results,
         'worker_pid': os.getpid(),
         'rss_mb': get_memory_mb(fast=True),
         'worker_messages': tuple(capture_handler.messages),
-        'worker_cache_stats': _WORKER_WAVEFORM_PAIR.get_cache_stats(),
+        'worker_cache_stats': cache_stats,
     }
 
 

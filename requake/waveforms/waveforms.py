@@ -567,8 +567,17 @@ def process_waveforms(tr_or_st):
     return tr_or_st
 
 
-def cc_waveform_pair(tr1, tr2, mode='events'):
-    """Perform cross-correlation."""
+def cc_waveform_pair(tr1, tr2, mode='events', processed=False):
+    """
+    Perform cross-correlation.
+
+    :param tr1: first trace
+    :param tr2: second trace
+    :param mode: ``'events'``, ``'scan'`` or any other value used by the
+        callers
+    :param processed: when ``True``, the traces are already demeaned and
+        filtered, and are not processed again
+    """
     # Lazy import: importing obspy.signal pulls in matplotlib through
     # obspy.signal.spectral_estimation, which is unneeded for commands
     # that do not cross-correlate waveforms (e.g. print_families).
@@ -589,8 +598,9 @@ def cc_waveform_pair(tr1, tr2, mode='events'):
             logger.error(
                 'The two traces have a different sampling interval.')
             rq_exit(1)
-    tr1 = process_waveforms(tr1)
-    tr2 = process_waveforms(tr2)
+    if not processed:
+        tr1 = process_waveforms(tr1)
+        tr2 = process_waveforms(tr2)
     shift = int(config.cc_max_shift / dt1)
     cc = correlate(tr1, tr2, shift)
     abs_max = bool(config.cc_allow_negative)

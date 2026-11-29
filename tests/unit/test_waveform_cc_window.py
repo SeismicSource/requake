@@ -11,6 +11,7 @@ Unit tests for trimming waveforms to the cross-correlation window.
 """
 
 import unittest
+from argparse import Namespace
 from unittest.mock import patch
 import numpy as np
 from obspy import Trace, UTCDateTime
@@ -221,6 +222,58 @@ class TestAlignPairFill(unittest.TestCase):
             tr2.stats.P_arrival_time - tr2.stats.starttime, 1.05)
         self.assertAlmostEqual(
             tr2.stats.S_arrival_time - tr2.stats.starttime, 2.05)
+
+
+class TestCrossCorrelationOfProcessedTraces(unittest.TestCase):
+    """A trace already filtered must not be filtered a second time."""
+
+    def setUp(self):
+        """Use the cross-correlation options of a catalog scan."""
+        config['cc_max_shift'] = 0.1
+        config['cc_allow_negative'] = False
+        config['cc_freq_min'] = 5.0
+        config['cc_freq_max'] = 10.0
+        config['args'] = Namespace(freq_band=None)
+
+    def _trace(self):
+        delta = 0.01
+        tr = Trace(data=np.sin(np.arange(200) * 0.3))
+        tr.stats.sampling_rate = 1 / delta
+        tr.stats.starttime = UTCDateTime('2020-01-01T00:00:00')
+        return tr
+
+    def test_processed_traces_skip_the_filter(self):
+        """The filter must not run when the traces are already processed."""
+        tr1, tr2 = self._trace(), self._trace()
+        with patch.object(
+            waveform_module, 'process_waveforms',
+        ) as process:
+            waveform_module.cc_waveform_pair(tr1, tr2, processed=True)
+        process.assert_not_called()
+
+    def test_unprocessed_traces_are_filtered(self):
+        """The default keeps filtering both traces."""
+        tr1, tr2 = self._trace(), self._trace()
+        with patch.object(
+            waveform_module, 'process_waveforms',
+            side_effect=lambda tr: tr,
+        ) as process:
+            waveform_module.cc_waveform_pair(tr1, tr2)
+        self.assertEqual(process.call_count, 2)
+
+    def test_processed_and_unprocessed_agree(self):
+        """Filtering once and reusing the result must not change the cc."""
+        tr1, tr2 = self._trace(), self._trace()
+        tr2.data = np.roll(tr2.data, 3)
+        lag_ref, _, cc_ref = waveform_module.cc_waveform_pair(tr1, tr2)
+        processed = (
+            waveform_module.process_waveforms(tr1),
+            waveform_module.process_waveforms(tr2),
+        )
+        lag, _, cc = waveform_module.cc_waveform_pair(
+            *processed, processed=True)
+        self.assertEqual(lag, lag_ref)
+        self.assertAlmostEqual(cc, cc_ref, places=12)
 
 
 if __name__ == '__main__':

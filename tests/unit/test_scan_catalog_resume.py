@@ -36,6 +36,7 @@ from requake.scan.slurm_diagnostics import (
 )
 from requake.scan.scan_catalog_workers import (
     _ParallelCacheStatsCollector,
+    _ProcessedTraceCache,
     _effective_worker_cache_size,
     _max_pending_futures,
     process_valid_pair_indices,
@@ -492,6 +493,44 @@ class TestScanCatalogResume(unittest.TestCase):
         self.assertEqual(results[1][:3], (
             WORKERS_MODULE._RESULT_OK, 1, 2,
         ))
+
+    def test_processed_cache_reuses_the_filtered_trace(self):
+        """Filtering a trace must happen once, not once per pair."""
+        event = _DummyEvent('ev1')
+        event.trace_id = 'IV.ATFO..HHZ'
+        trace = SimpleNamespace(data=None)
+        filtered = SimpleNamespace(data=np.zeros(4))
+        cache = _ProcessedTraceCache(10)
+        with patch.object(
+            WORKERS_MODULE, 'process_waveforms', return_value=filtered,
+        ) as process:
+            first = cache.get(event, trace)
+            second = cache.get(event, trace)
+        self.assertIs(first, second)
+        self.assertEqual(process.call_count, 1)
+        self.assertEqual(cache.hits, 1)
+        self.assertEqual(cache.misses, 1)
+        stats = cache.get_cache_stats()
+        self.assertEqual(stats['processed_cache_hits'], 1)
+        self.assertEqual(stats['processed_cache_hit_rate'], 0.5)
+
+    def test_processed_cache_evicts_the_oldest_trace(self):
+        """The cache must not grow past its size."""
+        cache = _ProcessedTraceCache(2)
+        filtered = SimpleNamespace(data=np.zeros(4))
+        ev1 = _DummyEvent('ev1')
+        ev1.trace_id = 'IV.ATFO..HHZ'
+        ev2 = _DummyEvent('ev2')
+        ev2.trace_id = 'IV.ATFO..HHZ'
+        ev3 = _DummyEvent('ev3')
+        ev3.trace_id = 'IV.ATFO..HHZ'
+        with patch.object(
+            WORKERS_MODULE, 'process_waveforms', return_value=filtered,
+        ):
+            cache.get(ev1, SimpleNamespace(data=None))
+            cache.get(ev2, SimpleNamespace(data=None))
+            cache.get(ev3, SimpleNamespace(data=None))
+        self.assertEqual(cache.get_cache_stats()['processed_cache_size'], 2)
 
     def test_pairs_per_task_balances_small_scans(self):
         """A short pair list still gives each worker several tasks."""
