@@ -51,7 +51,6 @@ from .scan_catalog_pair_list import (
     pair_list_dir,
     read_cursor,
     remove_pair_list,
-    write_cursor,
     write_pair_list,
 )
 from .scan_catalog_pairs import (
@@ -213,7 +212,7 @@ def _pair_list_from_disk(catalog, scan_id, catalog_id, params_hash):
         params_hash=params_hash,
     )
     npairs = int(meta['npairs'])
-    return open_pair_list(scan_id, npairs), npairs, True
+    return open_pair_list(scan_id, npairs), npairs, False
 
 
 def _mask_legacy_pairs(
@@ -441,7 +440,9 @@ def scan_catalog():
             nevents=nevents,
             label=getattr(config.args, 'label', None),
         )
-        write_cursor(scan_id, 0)
+        # A replacement scans every pair again, so the list it starts
+        # from must be the full one and not the remainder of a resume.
+        remove_pair_list(scan_id)
         logger.info(f'[rq:scan] Replacing scan {scan_id}')
     elif continue_scan:
         logger.info(f'[rq:scan] Continuing scan {scan_id}')

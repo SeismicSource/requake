@@ -663,6 +663,43 @@ class TestScanCatalogResume(unittest.TestCase):
         cursor.maybe_persist(MagicMock(), force=True)
         self.assertEqual(written, [])
 
+    def test_pair_list_reports_whether_it_was_built(self):
+        """A list built now must not count as reused.
+
+        A freshly built list means the scan has to mask the pairs still
+        stored from an earlier run.
+        """
+        meta = {'npairs': 3}
+        with patch.object(
+            SCAN_CATALOG_MODULE, 'load_pair_list',
+            return_value=(None, None),
+        ), patch.object(
+            SCAN_CATALOG_MODULE, 'build_pair_list', return_value=meta,
+        ), patch.object(
+            SCAN_CATALOG_MODULE, 'open_pair_list',
+            return_value=np.zeros((3, 2), dtype=np.int32),
+        ):
+            _, npairs, reused = SCAN_CATALOG_MODULE._pair_list_from_disk(
+                [_DummyEvent('A')], 1, 1, 'abc',
+            )
+        self.assertEqual(npairs, 3)
+        self.assertFalse(reused)
+
+    def test_pair_list_reports_a_reused_list(self):
+        """A list already on disk must be reported as reused."""
+        with patch.object(
+            SCAN_CATALOG_MODULE, 'load_pair_list',
+            return_value=({'npairs': 2}, np.zeros((2, 2), dtype=np.int32)),
+        ), patch.object(
+            SCAN_CATALOG_MODULE, 'build_pair_list',
+        ) as build:
+            _, npairs, reused = SCAN_CATALOG_MODULE._pair_list_from_disk(
+                [_DummyEvent('A')], 1, 1, 'abc',
+            )
+        self.assertEqual(npairs, 2)
+        self.assertTrue(reused)
+        build.assert_not_called()
+
     def test_resuming_a_complete_scan_does_nothing(self):
         """A scan that ran to completion must not be reprocessed."""
         with patch.object(
