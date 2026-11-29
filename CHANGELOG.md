@@ -20,6 +20,9 @@ Copyright (c) 2021-2026 Claudio Satriano <satriano@ipgp.fr>
   reopening it every hundred pairs, which on a network filesystem cost
   a WAL checkpoint each time and could cap the scan at a thousand
   pairs per second.
+- A waveform fetch costs fewer statements in the cache: the prefetch
+  offsets are memoized, and the failure state of an event is reused for
+  a minute instead of being queried four times per pair.
 - ``wfcache prefetch`` can now run as several instances on the same
   output directory: each instance claims the windows it downloads, so
   no window is downloaded twice.

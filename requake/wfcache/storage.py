@@ -114,6 +114,16 @@ _CACHE_EXISTS_CHECKED_AT = 0.0
 # How often a missing cache file is looked for again: a prefetch run may
 # create it while a scan is starting.
 _CACHE_EXISTS_RECHECK_S = 60.0
+# Values of cache_meta are read once per waveform fetch and never change
+# during a scan, so they are memoized per process.
+_CACHE_META_MEMO = {}
+_CACHE_META_MEMO_MAX = 1000
+# Results of has_exhausted_failure() are reused for a short while: a pair
+# asks for the same events several times, and every statement is a
+# round trip on a network filesystem.
+_FAILURE_CHECK_MEMO = {}
+_FAILURE_CHECK_TTL_S = 60.0
+_FAILURE_CHECK_MAX_ENTRIES = 20000
 
 
 def _claim_owner_token():
@@ -525,19 +535,51 @@ def write_cache_meta(key, value):
         ),
         'write cache metadata',
     )
+    _memo_put_cache_meta(cache_path, key, value)
+
+
+def _memo_put_cache_meta(cache_path, key, value):
+    """Store a cache_meta value in the per-process memo."""
+    global _CACHE_META_MEMO  # pylint: disable=global-statement
+    if len(_CACHE_META_MEMO) >= _CACHE_META_MEMO_MAX:
+        _CACHE_META_MEMO = {}
+    _CACHE_META_MEMO[(str(cache_path), str(key))] = str(value)
 
 
 def read_cache_meta(key):
-    """Read a value from cache_meta, returning None if absent."""
+    """
+    Read a value from cache_meta, returning None if absent.
+
+    A missing value is looked up again on the next call, but values that
+    are found are memoized: a scan reads the same two keys for every
+    waveform it fetches, and each statement is a round trip when the
+    cache is on network storage.
+    """
+    global _CACHE_META_MEMO  # pylint: disable=global-statement
     cache_path = get_waveform_cache_db_path()
     if cache_path is None or not _cache_file_exists(cache_path):
         return None
+    memo_key = (str(cache_path), str(key))
+    if memo_key in _CACHE_META_MEMO:
+        return _CACHE_META_MEMO[memo_key]
     conn = _get_cache_connection(cache_path)
     row = conn.execute(
         'SELECT value FROM cache_meta WHERE key = ?',
         (str(key),),
     ).fetchone()
-    return row['value'] if row is not None else None
+    if row is None:
+        return None
+    if len(_CACHE_META_MEMO) >= _CACHE_META_MEMO_MAX:
+        _CACHE_META_MEMO = {}
+    _CACHE_META_MEMO[memo_key] = row['value']
+    return row['value']
+
+
+def _forget_failure_check(cache_path, evid, trace_id):
+    """Drop the memoized failure state of one event."""
+    _FAILURE_CHECK_MEMO.pop(
+        (str(cache_path), str(evid), str(trace_id)), None
+    )
 
 
 def begin_cache_write_batch():
@@ -853,6 +895,11 @@ def has_exhausted_failure(evid, trace_id):
     cache_path = get_waveform_cache_db_path()
     if cache_path is None or not _cache_file_exists(cache_path):
         return False
+    memo_key = (str(cache_path), str(evid), str(trace_id))
+    now_mono = time.monotonic()
+    cached = _FAILURE_CHECK_MEMO.get(memo_key)
+    if cached is not None and now_mono - cached[0] < _FAILURE_CHECK_TTL_S:
+        return cached[1]
     conn = _get_cache_connection(cache_path)
     current_max_retries, _ = _failure_limits()
     now_ns = _utc_to_ns(UTCDateTime())
@@ -869,7 +916,11 @@ def has_exhausted_failure(evid, trace_id):
         ''',
         (str(evid), str(trace_id), current_max_retries, now_ns),
     ).fetchone()
-    return row is not None
+    result = row is not None
+    if len(_FAILURE_CHECK_MEMO) >= _FAILURE_CHECK_MAX_ENTRIES:
+        _FAILURE_CHECK_MEMO.clear()
+    _FAILURE_CHECK_MEMO[memo_key] = (now_mono, result)
+    return result
 
 
 def should_skip_waveform_download(evid, trace_id, starttime, endtime):
@@ -995,6 +1046,7 @@ def register_waveform_failure(evid, trace_id, starttime, endtime, error):
         )
 
     _write_transaction(conn, work, 'register waveform failure')
+    _forget_failure_check(cache_path, evid, trace_id)
 
 
 def clear_waveform_failure(evid, trace_id, starttime, endtime):
@@ -1016,6 +1068,7 @@ def clear_waveform_failure(evid, trace_id, starttime, endtime):
         ),
         'clear waveform failure',
     )
+    _forget_failure_check(cache_path, evid, trace_id)
 
 
 def read_waveform_cache_summary(integrity=False):
@@ -1235,8 +1288,10 @@ def reset_waveform_failures(
     if dry_run:
         return int(conn.execute(query, tuple(params)).fetchone()[0])
     delete_query = f'DELETE FROM waveform_failures{where_clause}'
-    return _immediate_transaction(
+    deleted = _immediate_transaction(
         conn,
         lambda: conn.execute(delete_query, params).rowcount,
         'reset waveform failures',
     )
+    _FAILURE_CHECK_MEMO.clear()
+    return deleted

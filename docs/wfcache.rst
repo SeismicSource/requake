@@ -31,7 +31,11 @@ By default the cache is the file ``waveform_cache.sqlite`` in the
 output directory.  Set ``catalog_waveform_disk_cache_path`` to keep it
 elsewhere — typically on a node-local filesystem of a cluster, because
 a scan reads the cache one window at a time, at random, and every read
-pays the latency of the filesystem that holds it.
+pays the latency of the filesystem that holds it.  On a shared
+filesystem the read lock that SQLite takes for each statement dominates
+that latency: on the IPGP S-CAPAD cluster a single window read took
+20-30 ms from the shared scratch, against 1.3 ms from a local copy and
+0.05 ms from a read-only copy opened on the same shared filesystem.
 
 All ``requake wfcache`` subcommands and the scan read the same setting,
 so a prefetch run and a scan must agree on it.  On a cluster, populate

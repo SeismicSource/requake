@@ -228,6 +228,13 @@ class WaveformPair:
         st = Stream()
         for ev in pair:
             cache_key = f'{ev.evid}_{ev.trace_id}'
+            # A trace already in memory needs no fetch, so answering
+            # from it costs no database round trip.
+            tr = self._cache_get(cache_key)
+            if tr is not None:
+                self.trace_cache_hits += 1
+                st.append(tr)
+                continue
             # In-memory skip set: once an event fails, all subsequent
             # pairs that include it are silently skipped.
             if cache_key in self.skipped_evids_traceids:
@@ -238,11 +245,6 @@ class WaveformPair:
             if has_exhausted_failure(ev.evid, ev.trace_id):
                 self.skipped_evids_traceids.add(cache_key)
                 self.skipped_trace_hits += 1
-                continue
-            tr = self._cache_get(cache_key)
-            if tr is not None:
-                self.trace_cache_hits += 1
-                st.append(tr)
                 continue
             self.trace_cache_misses += 1
             try:
