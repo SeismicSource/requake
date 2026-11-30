@@ -23,6 +23,10 @@ Copyright (c) 2021-2026 Claudio Satriano <satriano@ipgp.fr>
 - ``--resume`` starts where the scan stopped instead of rebuilding the
   pair list, which is kept next to the database; set
   ``catalog_scan_keep_pair_list`` to keep it when the scan completes.
+- A scan warns when the parallel waveform cache is too small to hold
+  the events it works on, and gives the value to set instead.
+- Scan timings longer than a minute also show the equivalent minutes
+  and hours, e.g. ``1553.1s (25m 53s)``.
 - New ``catalog_waveform_disk_cache_path`` option to keep the waveform
   cache outside the output directory, and new
   ``catalog_waveform_disk_cache_stage_dir`` to have a scan copy it to
@@ -30,10 +34,6 @@ Copyright (c) 2021-2026 Claudio Satriano <satriano@ipgp.fr>
 - ``wfcache prefetch`` can run as several instances on the same output
   directory without downloading a window twice.  New ``--claim-ttl``
   and ``--clear-claims`` options; ``wfcache inspect`` shows the claims.
-- A scan warns when the parallel waveform cache is too small to hold
-  the events it works on, and gives the value to set instead.
-- Scan timings longer than a minute also show the equivalent minutes
-  and hours, e.g. ``1553.1s (25m 53s)``.
 
 ## [0.8.5] - 2026-11-09
 
