@@ -159,6 +159,10 @@ def average_group_size():
 
 def log_pair_grouping_stats(valid_pair_idx):
     """Log whether pairs are grouped by first event."""
+    stats = getattr(valid_pair_idx, 'stats', None)
+    if stats is not None:
+        _log_compact_grouping_stats(stats())
+        return
     npairs = len(valid_pair_idx)
     if npairs == 0:
         logger.info('[rq:pairs] Pair grouping: no pairs to verify')
@@ -191,6 +195,22 @@ def log_pair_grouping_stats(valid_pair_idx):
             '[rq:pairs] Pairs are not grouped by first event; '
             'waveform reuse may be degraded.'
         )
+
+
+def _log_compact_grouping_stats(stats):
+    """Log the grouping of a pair list read from its index."""
+    if not stats.get('groups'):
+        logger.info('[rq:pairs] Pair grouping: no pairs to verify')
+        return
+    _AVG_GROUP_SIZE['pairs'] = stats['mean']
+    logger.info(
+        f'[rq:pairs] Pair grouping: '
+        f'monotonic_first=True, '
+        f'first-event groups={stats["groups"]:n}, '
+        f'avg consecutive pairs per first event={stats["mean"]:.1f}, '
+        f'median consecutive pairs per first event={stats["median"]:.1f}, '
+        f'max consecutive pairs per first event={stats["max"]:n}'
+    )
 
 
 def load_existing_pair_ids(catalog, scan_id):

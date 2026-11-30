@@ -46,6 +46,7 @@ from ..waveforms import (
 )
 from .scan_catalog_pair_list import (
     build_pair_list,
+    pair_list_size,
     load_pair_list,
     open_pair_list,
     pair_list_dir,
@@ -207,7 +208,7 @@ def _pair_list_from_disk(catalog, scan_id, catalog_id, params_hash):
         npairs = int(meta['npairs'])
         logger.info(
             f'[rq:scan] Reusing the pair list of scan {scan_id}: '
-            f'{npairs:n} pairs'
+            f'{npairs:n} pairs in {pair_list_size(meta) / 2 ** 30:.1f} GiB'
         )
         return pair_idx, npairs, True
     logger.info(

@@ -603,6 +603,26 @@ def _iter_pair_blocks(pair_indices, block_size=PAIRS_PER_TASK, start=0):
         yield position, pair_indices[position:position + block_size]
 
 
+def _iter_pairs(pair_indices, start, stop, chunk=PAIRS_PER_TASK):
+    """
+    Yield the pairs of a range, one chunk at a time.
+
+    A serial scan walks the whole range, which for a compact list read
+    from disk has to be decoded a block at a time instead of all at
+    once.
+
+    :param pair_indices: pair list, an array or a compact reader
+    :param start: first pair to yield
+    :param stop: pair to stop before
+    :param chunk: pairs decoded per step
+    :return: iterator of ``(first, second)`` index pairs
+    """
+    for position in range(start, stop, chunk):
+        block = pair_indices[position:min(position + chunk, stop)]
+        for idx1, idx2 in block:
+            yield int(idx1), int(idx2)
+
+
 def _warn_if_cache_cannot_hold_a_group(worker_cache_size, nprocs):
     """
     Warn when a worker cache is smaller than one group of pairs.
@@ -1330,7 +1350,7 @@ def _process_pairs_with_results(
     _use_processed_cache(_effective_worker_cache_size(1))
     batch_of_pairs = []
     analyzed_pairs = 0
-    pairs = valid_pair_idx[start_index:start_index + npairs]
+    pairs = _iter_pairs(valid_pair_idx, start_index, start_index + npairs)
     try:
         analyzed_pairs = _process_pairs_in_order(
             pairs, catalog, state, show_pbar, pbar, cursor,

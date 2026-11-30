@@ -194,14 +194,21 @@ specific scan, ``-l``/``--label`` to give it a name, and
 
 The list of event pairs is written next to the database, in
 ``OUTDIR/scan_<id>_pairs``, and the position reached is saved with it
-every 30 s.  Resuming a large scan therefore does not rebuild the pair
-list, which takes tens of minutes on a catalog of several hundred
-thousand events, and it starts from the pair it stopped at.  The pairs
-of the blocks that were running when the scan stopped are analyzed
-again; storing a pair replaces it, so the result is unchanged.  Set
+every 30 s.  The list is stored compactly: the events of a
+neighbourhood are close along the spatial curve, so the second index of
+a pair is recorded as the distance from the previous one, in one byte
+per pair, and a small index next to it holds the start of each group.
+Ten billion pairs need about ten gigabytes instead of eighty, and the
+scan still reads the list from any pair it needs.
+
+Resuming a large scan therefore does not rebuild the pair list, which
+takes tens of minutes on a catalog of several hundred thousand events,
+and it starts from the pair it stopped at.  The pairs of the blocks
+that were running when the scan stopped are analyzed again; storing a
+pair replaces it, so the result is unchanged.  Set
 ``catalog_scan_keep_pair_list`` to ``True`` to keep the list when the
 scan completes, e.g. to reuse it for a scan with the same parameters;
-otherwise it is removed, since it takes tens of gigabytes.
+otherwise it is removed, since it still takes several gigabytes.
 
 The results of the pairs are written to a second file in the same
 directory, ``results.bin``, and loaded into the database at the end of
