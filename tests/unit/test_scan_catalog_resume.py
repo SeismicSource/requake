@@ -11,6 +11,7 @@ Unit tests for scan_catalog restart/continue controls.
 """
 
 import sys
+import tempfile
 import itertools
 import logging
 import re
@@ -680,14 +681,14 @@ class TestScanCatalogResume(unittest.TestCase):
         A freshly built list means the scan has to mask the pairs still
         stored from an earlier run.
         """
-        meta = {'npairs': 3}
+        meta = {'npairs': 3, 'version': 2}
         with patch.object(
             SCAN_CATALOG_MODULE, 'load_pair_list',
             return_value=(None, None),
         ), patch.object(
             SCAN_CATALOG_MODULE, 'build_pair_list', return_value=meta,
         ), patch.object(
-            SCAN_CATALOG_MODULE, 'open_pair_list',
+            SCAN_CATALOG_MODULE, 'open_compact_pair_list',
             return_value=np.zeros((3, 2), dtype=np.int32),
         ):
             _, npairs, reused = SCAN_CATALOG_MODULE._pair_list_from_disk(
@@ -695,6 +696,35 @@ class TestScanCatalogResume(unittest.TestCase):
             )
         self.assertEqual(npairs, 3)
         self.assertFalse(reused)
+
+    def test_pair_list_built_now_is_read_back(self):
+        """A list built during the scan is opened in its own format."""
+        from requake.config import config
+        from requake.scan import scan_catalog_pair_list as pair_list
+        previous_args = config.get('args', None)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            config['args'] = SimpleNamespace(outdir=tmpdir)
+            self.addCleanup(config.__setitem__, 'args', previous_args)
+            meta = pair_list.write_pair_list(
+                np.array([[0, 1], [0, 2], [1, 2]], dtype='<i4'),
+                1, catalog_id=1, params_hash='abc', nevents=3,
+            )
+            with patch.object(
+                SCAN_CATALOG_MODULE, 'load_pair_list',
+                return_value=(None, None),
+            ), patch.object(
+                SCAN_CATALOG_MODULE, 'build_pair_list',
+                return_value=meta,
+            ):
+                pair_idx, npairs, reused = (
+                    SCAN_CATALOG_MODULE._pair_list_from_disk(
+                        [_DummyEvent('A')], 1, 1, 'abc',
+                    )
+                )
+            self.assertFalse(reused)
+            self.assertEqual(npairs, 3)
+            self.assertEqual(
+                pair_idx[:3].tolist(), [[0, 1], [0, 2], [1, 2]])
 
     def test_pair_list_reports_a_reused_list(self):
         """A list already on disk must be reported as reused."""

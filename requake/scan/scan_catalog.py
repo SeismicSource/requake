@@ -45,9 +45,11 @@ from ..waveforms import (
     NoMetadataError, MetadataMismatchError,
 )
 from .scan_catalog_pair_list import (
+    PAIR_LIST_LEGACY_VERSION,
     build_pair_list,
     pair_list_size,
     load_pair_list,
+    open_compact_pair_list,
     open_pair_list,
     pair_list_dir,
     read_cursor,
@@ -221,7 +223,9 @@ def _pair_list_from_disk(catalog, scan_id, catalog_id, params_hash):
         params_hash=params_hash,
     )
     npairs = int(meta['npairs'])
-    return open_pair_list(scan_id, npairs), npairs, False
+    if meta.get('version') == PAIR_LIST_LEGACY_VERSION:
+        return open_pair_list(scan_id, npairs), npairs, False
+    return open_compact_pair_list(scan_id, npairs), npairs, False
 
 
 def _mask_legacy_pairs(
