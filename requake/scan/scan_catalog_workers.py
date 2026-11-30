@@ -1017,7 +1017,7 @@ def _start_importer(scan_id, catalog, state):
         process.start()
     except (OSError, ValueError) as err:
         logger.warning(
-            '[rq:results] Cannot start the results importer, the '
+            '[rq:importer] Cannot start the results importer, the '
             f'results will be loaded at the end: {err}'
         )
         return None
@@ -1035,7 +1035,7 @@ def _stop_importer(state):
     process.join(timeout=3600.0)
     if process.is_alive():
         logger.warning(
-            '[rq:results] The results importer is still loading; the '
+            '[rq:importer] The results importer is still loading; the '
             'next run will load what is left'
         )
 

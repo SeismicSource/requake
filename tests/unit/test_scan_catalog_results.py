@@ -217,6 +217,32 @@ class TestResultsFile(unittest.TestCase):
         self.assertEqual(loaded, [3])
         self.assertFalse(results_mod.pending_files(1))
 
+    def test_the_importer_reports_its_progress(self):
+        """A long load says where it is, under its own tag."""
+        catalog = [_event(index) for index in range(8)]
+        with patch.object(results_mod, 'RESULTS_ROTATE_ROWS', 3):
+            writer = ResultsWriter(1)
+            _write_rows(writer, _rows(3))
+            writer.note_cursor(3)
+            writer.close()
+        stop = threading.Event()
+        stop.set()
+        with patch.object(results_mod, 'write_pair_records'):
+            with patch.object(results_mod, 'IMPORT_PROGRESS_ROWS', 2):
+                with self.assertLogs(
+                    'scan_catalog_results', level='INFO'
+                ) as logs:
+                    results_mod.import_in_background(1, catalog, stop)
+        progress = [
+            line for line in logs.output if results_mod.IMPORTER_TAG in line
+        ]
+        self.assertTrue(progress)
+        self.assertTrue(
+            any('Loaded 3 pairs from results-000001.bin' in line
+                and 'pairs/s' in line
+                for line in progress)
+        )
+
     def test_a_restart_hands_the_leftover_to_the_importer(self):
         """What a killed run left open becomes a file to load."""
         pair_list = PairListWriter(1)

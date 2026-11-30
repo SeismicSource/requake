@@ -29,6 +29,7 @@ import time
 import zlib
 from pathlib import Path
 
+from ..config.utils import format_duration
 from ..database.pairs import PairRecord, write_pair_records
 from .scan_catalog_pair_list import _write_atomic, pair_list_dir
 
@@ -59,6 +60,10 @@ ROTATED_GLOB = 'results-*.bin'
 STATUS_OK = 0
 STATUS_NO_WAVEFORM = 1
 STATUS_ERROR = 2
+# The load of the results is tagged apart from the bookkeeping of the
+# results file.
+IMPORTER_TAG = '[rq:importer]'
+IMPORT_PROGRESS_ROWS = 5_000_000
 
 
 def _results_path(scan_id):
@@ -503,6 +508,8 @@ def import_results(scan_id, catalog, path=None, trace_ids=None):
 def _import_chunks(scan_id, catalog, path, trace_ids):
     """Load every batch of a results file into the database."""
     imported = 0
+    reported = 0
+    start_time = time.monotonic()
     for _offset, rows in _chunks(path):
         # Sorting by event id turns the random page writes of an
         # indexed insert into a run of neighbouring leaves.
@@ -515,6 +522,14 @@ def _import_chunks(scan_id, catalog, path, trace_ids):
             ]
             write_pair_records(records, scan_id, append=True)
             imported += len(records)
+        if imported - reported >= IMPORT_PROGRESS_ROWS:
+            reported = imported
+            elapsed = time.monotonic() - start_time
+            logger.info(
+                f'{IMPORTER_TAG} Loaded {imported:n} pairs from '
+                f'{Path(path).name} in {format_duration(elapsed)} '
+                f'({imported / max(elapsed, 1e-9):,.0f} pairs/s)'
+            )
     return imported
 
 
@@ -549,8 +564,8 @@ def import_pending_results(scan_id, catalog, remove=True):
                     pass
     if imported:
         logger.info(
-            f'[rq:results] Loaded {imported:n} pairs from the results '
-            f'file in {time.monotonic() - start:.1f}s'
+            f'{IMPORTER_TAG} Loaded {imported:n} pairs from the results '
+            f'file in {format_duration(time.monotonic() - start)}'
         )
     return imported
 
@@ -626,7 +641,7 @@ def import_pending_files(scan_id, catalog, trace_ids=None, remove=True):
                 scan_id, catalog, path=path, trace_ids=trace_ids)
         except (OSError, RuntimeError) as err:
             logger.warning(
-                f'[rq:results] Cannot load {path.name}: {err}'
+                f'{IMPORTER_TAG} Cannot load {path.name}: {err}'
             )
             continue
         if remove:
@@ -671,7 +686,7 @@ def _drain_pending_files(scan_id, catalog, trace_ids):
                 scan_id, catalog, path=path, trace_ids=trace_ids)
         except (OSError, RuntimeError) as err:
             logger.warning(
-                f'[rq:results] Cannot load {path.name}: {err}'
+                f'{IMPORTER_TAG} Cannot load {path.name}: {err}'
             )
             time.sleep(60.0)
             continue
@@ -680,7 +695,7 @@ def _drain_pending_files(scan_id, catalog, trace_ids):
         except OSError:
             continue
         logger.info(
-            f'[rq:results] Loaded {rows:n} pairs from {path.name}'
+            f'{IMPORTER_TAG} Loaded {rows:n} pairs from {path.name}'
         )
 
 
