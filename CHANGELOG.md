@@ -4,95 +4,39 @@ Copyright (c) 2021-2026 Claudio Satriano <satriano@ipgp.fr>
 
 ## [unreleased]
 
-- Catalog scans visit the catalog along a spatial curve, so consecutive
-  pairs share their waveforms: large scans no longer answer only half
-  of the cache lookups with the in-memory cache.  Set
-  ``catalog_scan_spatial_order`` to ``false`` to restore the old order.
+- ``scan catalog`` is much faster on a large catalog:
+  - the catalog is visited along a spatial curve, so consecutive pairs
+    share their waveforms; set ``catalog_scan_spatial_order`` to
+    ``false`` to restore the previous order;
+  - the pairs reach a worker in blocks of neighbouring events, so the
+    waveforms of a neighbourhood stay in its cache;
+  - a worker reuses the traces it has already filtered, and the travel
+    times it has already computed;
+  - the worker pool inherits the catalog instead of copying it, so a
+    scan of a large catalog starts in seconds;
+  - the cached traces are kept in single precision, halving the memory
+    of a worker;
+  - the results reach the database in one go at the end of the run,
+    instead of a row at a time during the scan;
+  - a scan no longer contacts the FDSN services when it starts, and no
+    longer aborts when one is unreachable.
+- ``--resume`` starts where the scan stopped instead of rebuilding the
+  pair list, which is kept next to the database; set
+  ``catalog_scan_keep_pair_list`` to keep it when the scan completes.
+- The results of a scan reach the database at the end of the run, or at
+  the start of the next one when the run is interrupted: a kill loses
+  no pair, and a load that was interrupted is simply repeated.
 - New ``catalog_waveform_disk_cache_path`` option to keep the waveform
-  cache outside the output directory, for instance on a node-local
-  filesystem.
-- Waveform cache lookups no longer repeat a filesystem ``mkdir`` and
-  ``stat`` of the output directory, which was slow on network storage.
-- ``scan catalog --resume`` drops the pairs already stored in place, so
-  resuming a multi-billion-pair scan no longer needs several extra
-  copies of the pair list.
-- The scan keeps its output database open across batches instead of
-  reopening it every hundred pairs, which on a network filesystem cost
-  a WAL checkpoint each time and could cap the scan at a thousand
-  pairs per second.
-- A waveform fetch costs fewer statements in the cache: the prefetch
-  offsets are memoized, and the failure state of an event is reused for
-  a minute instead of being queried four times per pair.
-- ``scan catalog`` can copy the waveform cache into a node-local
-  directory (``catalog_waveform_disk_cache_stage_dir``), merge back the
-  rows it writes and remove the copy.
-- Worker processes no longer contact the FDSN services when they start:
-  the clients are created on the first download.  A large scan made one
-  service lookup per worker at every pool recycle, and an unreachable
-  service aborted the whole run.
-- ``wfcache prefetch`` can now run as several instances on the same
-  output directory: each instance claims the windows it downloads, so
-  no window is downloaded twice.
-- New ``wfcache prefetch --claim-ttl`` and ``--clear-claims`` options;
-  ``wfcache inspect`` reports the active claims.
-- Scan timings longer than a minute also show the equivalent minutes and
-  hours, e.g. ``1553.1s (25m 53s)``.
-- Cross-correlation no longer demeans, tapers and filters each trace
-  for every pair: a worker keeps the filtered traces of the events it
-  sees and reuses them, which nearly halves the time spent per pair.
-  Serial scans use the same cache.
-- A scan writes its pairs in transactions of 5,000 rows instead of 100,
-  and lets the write-ahead log grow to 32 MB before checkpointing it:
-  on a network filesystem a checkpoint is what makes a commit slow, and
-  a large scan was paying for one every few hundred pairs.
-- A catalog scan writes its event-pair list to
-  ``OUTDIR/scan_<id>_pairs`` and saves the position it reached, so
-  ``--resume`` no longer rebuilds the list nor scans the pair table to
-  find the pairs already done.  A restart of a large scan now takes a
-  minute instead of the better part of an hour, and the pair list no
-  longer has to stay in memory.  Set ``catalog_scan_keep_pair_list`` to
-  keep the list when the scan completes.
-- Scan workers keep their cached traces in single precision, halving
-  the memory of the waveform cache without changing the results.
-- The scan warns when ``catalog_waveform_cache_size_parallel`` cannot
-  hold the pairs that share their first event: such a cache evicts the
-  waveform it is about to reuse and answers only half of the lookups.
-- A forking worker pool inherits the catalog from the parent instead of
-  receiving a copy, which on a large catalog cost minutes of startup and
-  gigabytes of memory per worker.
-- The filtered traces of a worker are capped at 4,096 entries and the
-  pairs travel in blocks of 100,000, to leave room for the pair list of
-  a multi-billion-pair scan.
-- The waveform cache copy on node-local storage is now named after the
-  process that made it, so two scans running on the same node no longer
-  share the copy; the scan also removes the copies left behind by
-  finished jobs.
-- Parallel scans hand out blocks of contiguous pairs instead of single
-  pairs, so the waveforms of a neighbourhood reach the same worker and
-  are found in its cache.  With one pair per task, workers spent most of
-  their time fetching and the inter-process overhead capped the scan.
-- A scan reading a staged waveform cache no longer takes a SQLite read
-  lock for every lookup, since the copy is private and nothing writes
-  it: the workers no longer queue on the cache on a busy node.
-- ``log_once`` drops a message that the logger would discard before
-  hashing it: a scan called it for every pair it could not analyze.
-- Travel times are memoized per geometry: a scan asked the velocity
-  model for the same event over and over, and each answer deep-copied
-  and depth-corrected the model, which took most of the time of a
-  worker in a dense area of the catalog.
-- The writer of a scan resolves the event ids once instead of twice per
-  pair: it keeps the lookup tables in memory instead of running two
-  statements per pair, which was the bulk of the time of a large scan.
-  It also gets a 256 MB page cache, which the default of 2 MB could not
-  hold even one batch of pairs.
-- ``scan catalog`` appends the results of its pairs to
-  ``OUTDIR/scan_<id>_pairs/results.bin`` and loads them into the
-  database at the end of the run, or at the start of the next one if
-  the run was interrupted.  Inserting a row per pair into a table of
-  billions of rows was the slowest part of a large scan, and the file
-  is written sequentially in a few microseconds per pair.  The file
-  survives a kill: its batches are checksummed, and the saved position
-  never moves past the pairs that reached the disk.
+  cache outside the output directory, and new
+  ``catalog_waveform_disk_cache_stage_dir`` to have a scan copy it to
+  node-local storage for the duration of the run.
+- ``wfcache prefetch`` can run as several instances on the same output
+  directory without downloading a window twice.  New ``--claim-ttl``
+  and ``--clear-claims`` options; ``wfcache inspect`` shows the claims.
+- A scan warns when the parallel waveform cache is too small to hold
+  the events it works on, and gives the value to set instead.
+- Scan timings longer than a minute also show the equivalent minutes
+  and hours, e.g. ``1553.1s (25m 53s)``.
 
 ## [0.8.5] - 2026-11-09
 

@@ -12,9 +12,25 @@
   newer syntax such as `match` or `X | Y` unions in runtime code.
 - Prefix module-internal helpers with `_`. A helper stops being private
   once another module uses it. Tests may import private helpers.
-- Keep CHANGELOG entries short, one to three lines: say what changed for
-  the user, not how. Flags, environment variables and other details
-  belong in `docs/`. Follow the style of the shorter existing entries.
+
+## Changelog
+
+`CHANGELOG.md` is read by users deciding whether to upgrade, not by
+developers reading a diff.  Write what they can now do, or no longer
+have to do, and leave the mechanism to `docs/` and to code comments.
+One to three lines per entry, wrapped like the rest of the file.
+
+- Name the effect, not the implementation: "a scan no longer rebuilds
+  the pair list when it resumes" reads well; "the list is memory
+  mapped" does not.
+- Group the entries of one effort under a single point with indented
+  `-` subpoints, instead of a run of one-liners: a performance effort
+  is one entry with a few short subpoints, not ten entries.
+- Mention a new option when users need it to get the new behaviour, and
+  leave its default, its values and its caveats to `docs/`, which the
+  entry can point to.
+- Drop what only matters to the code: pragmas, caches, locks, data
+  structures, function names, and measurements taken while developing.
 
 ## Documentation
 

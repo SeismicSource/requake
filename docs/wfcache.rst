@@ -46,6 +46,10 @@ into the cache, and the copy is removed.  The merge only copies the
 rows created during the run, so it stays cheap however large the cache
 is.
 
+Each copy is named after the process that made it, so two scans running
+on the same node do not share one, and a scan removes the copies that
+finished jobs left behind.
+
 The copy is private to the node, so a scan that cannot download
 waveforms — the case of ``catalog_waveform_require_prefetch = True`` —
 reads it without taking a read lock at all.  Every worker then reads

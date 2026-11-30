@@ -78,12 +78,17 @@ scan is not waiting for the network.
 The 64 workers were busy only about half of the time: the scan
 processed 1,570 pairs/s, against the 3,200 pairs/s that the workers
 would sustain if they spent all their time on the 20 ms of work per
-pair.  The rest of the time is spent outside the worker code, in the
-parent process that distributes the pairs and writes the results to
-the :doc:`output database <database_schemas>`.  That process now keeps
-the database open across batches: reopening it every hundred pairs
-meant a journal checkpoint each time, which on a shared filesystem can
-hold the whole scan to about a thousand pairs per second.
+pair.  The rest of the time was spent outside the worker code, in the
+parent process that distributed the pairs and wrote the results to
+the :doc:`output database <database_schemas>`, one row at a time.
+
+That process is no longer in the path of the scan: it appends the
+results to a flat file, which is sequential and costs a few
+microseconds per pair, and loads the file into the database at the end
+of the run (see :doc:`scan_catalog`).  A single row of
+the pair table, by contrast, costs a random write of a few pages: at
+billions of rows that alone holds a scan to a few thousand pairs per
+second, whatever the number of workers.
 
 A faster CPU or more workers therefore help only as long as the
 storage keeps up: the number of pairs, and the speed at which the
@@ -138,7 +143,9 @@ scratch filesystem that read costs tens of milliseconds; on node-local
 storage it costs a fraction of one.  Copy the prefetched cache to a
 local path before the job and point
 ``catalog_waveform_disk_cache_path`` at the copy, as described in
-:doc:`wfcache`.
+:doc:`wfcache`.  A worker also keeps the filtered traces it has already
+computed and the travel times of the events it has seen, so it pays for
+them once per event instead of once per pair.
 
 *Cache hits.*  A pair needs two waveforms, and in origin-time order the
 second one is almost always a miss: the in-memory cache answers about
