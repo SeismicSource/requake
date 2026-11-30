@@ -50,6 +50,11 @@ IMPORT_BATCH_ROWS = 50_000
 # Pairs-to-length samples kept in the metadata: the position stored with
 # the results file has to be recoverable if the file loses its tail.
 CURSOR_SAMPLES = 40
+# Rows a results file holds before it is closed and handed to the
+# importer.  At 22 bytes per row this is about 440 MB.
+RESULTS_ROTATE_ROWS = 20_000_000
+ROTATED_NAME = 'results-{:06d}.bin'
+ROTATED_GLOB = 'results-*.bin'
 
 STATUS_OK = 0
 STATUS_NO_WAVEFORM = 1
@@ -60,6 +65,28 @@ def _results_path(scan_id):
     """Return the path of the results file of a scan."""
     directory = pair_list_dir(scan_id)
     return None if directory is None else directory / RESULTS_NAME
+
+
+def rotated_path(scan_id, sequence):
+    """Return the path of one closed results file of a scan."""
+    directory = pair_list_dir(scan_id)
+    if directory is None:
+        return None
+    return directory / ROTATED_NAME.format(int(sequence))
+
+
+def pending_files(scan_id):
+    """
+    Return the closed results files waiting to be imported.
+
+    :param scan_id: scan whose results are looked for
+    :type scan_id: int
+    :rtype: list of Path
+    """
+    directory = pair_list_dir(scan_id)
+    if directory is None or not directory.exists():
+        return []
+    return sorted(directory.glob(ROTATED_GLOB))
 
 
 def _results_meta_path(scan_id):
@@ -188,6 +215,8 @@ class ResultsWriter:
         self.path = _results_path(self.scan_id)
         self.trace_ids = _trace_ids()
         self.samples = _stored_samples(self.scan_id)
+        self.sequence = _stored_sequence(self.scan_id)
+        self.rows = 0
         self._buffer = []
         self._fh = None
         if self.path is None:
@@ -241,6 +270,7 @@ class ResultsWriter:
             'trace_ids': self.trace_ids,
             'length': length,
             'samples': self.samples,
+            'sequence': self.sequence,
             'created_at': time.strftime('%Y-%m-%dT%H:%M:%S'),
         }
         _write_atomic(
@@ -259,10 +289,45 @@ class ResultsWriter:
         """
         if self._fh is None:
             return
+        self._write_batch()
         self._fh.flush()
         self.samples.append([self._fh.tell(), int(cursor)])
         del self.samples[:-CURSOR_SAMPLES]
         self._write_meta(length=self._fh.tell())
+        if self.rows >= RESULTS_ROTATE_ROWS:
+            self.rotate(cursor)
+
+    def rotate(self, cursor):
+        """
+        Hand the current file to the importer and start another.
+
+        The closed file is never written again, so another process
+        can load it while this one appends to the new one.  The
+        position of the scan is recorded in the metadata of the new
+        file, which is empty: the pairs before it are either in the
+        database or in the files handed over before.
+
+        :param cursor: pair the scan may resume from
+        :type cursor: int
+        """
+        if self._fh is None:
+            return
+        self.sync()
+        self._fh.close()
+        self.sequence += 1
+        target = rotated_path(self.scan_id, self.sequence)
+        if target is not None:
+            try:
+                os.replace(self.path, target)
+            except OSError as err:
+                logger.warning(
+                    f'[rq:results] Cannot hand over {self.path.name}'
+                    f' to the importer: {err}'
+                )
+        self._fh = open(self.path, 'ab')
+        self.rows = 0
+        self.samples = [[0, int(cursor)]]
+        self._write_meta(length=0)
 
     def _write_batch(self):
         """Append the buffered rows to the file as one framed batch."""
@@ -273,6 +338,7 @@ class ResultsWriter:
         self._fh.write(payload)
         self._fh.write(CHUNK_CRC.pack(zlib.crc32(payload)))
         self._fh.flush()
+        self.rows += len(self._buffer)
         self._buffer.clear()
 
     def append(self, row):
@@ -317,6 +383,12 @@ def _read_meta(scan_id):
     except (OSError, ValueError):
         return {}
     return meta if isinstance(meta, dict) else {}
+
+
+def _stored_sequence(scan_id):
+    """Return the number of results files already handed over."""
+    sequence = _read_meta(scan_id).get('sequence')
+    return sequence if isinstance(sequence, int) else 0
 
 
 def _stored_samples(scan_id):
@@ -458,33 +530,112 @@ def import_pending_results(scan_id, catalog, remove=True):
     :return: number of rows loaded
     :rtype: int
     """
-    path = _results_path(scan_id)
-    if path is None or not path.exists() or path.stat().st_size == 0:
-        return 0
-    meta_path = _results_meta_path(scan_id)
-    trace_ids = _trace_ids()
-    try:
-        meta = json.loads(Path(meta_path).read_text(encoding='utf-8'))
-        trace_ids = [str(t) for t in meta.get('trace_ids') or trace_ids]
-    except (OSError, ValueError, TypeError):
-        pass
+    trace_ids = _read_meta(scan_id).get('trace_ids') or _trace_ids()
+    trace_ids = [str(trace_id) for trace_id in trace_ids]
     start = time.monotonic()
-    imported = import_results(scan_id, catalog, path=path,
-                              trace_ids=trace_ids)
+    imported = import_pending_files(
+        scan_id, catalog, trace_ids=trace_ids, remove=remove)
+    path = _results_path(scan_id)
+    if path is not None and path.exists() and path.stat().st_size:
+        imported += import_results(
+            scan_id, catalog, path=path, trace_ids=trace_ids)
+        if remove:
+            for candidate in (path, _results_meta_path(scan_id)):
+                if candidate is None:
+                    continue
+                try:
+                    Path(candidate).unlink()
+                except OSError:
+                    pass
     if imported:
         logger.info(
             f'[rq:results] Loaded {imported:n} pairs from the results '
             f'file in {time.monotonic() - start:.1f}s'
         )
-    if remove:
-        for candidate in (path, meta_path):
-            if candidate is None:
-                continue
+    return imported
+
+
+def import_pending_files(scan_id, catalog, trace_ids=None, remove=True):
+    """
+    Load the results files a scan handed over, in order.
+
+    Each file is removed once its rows are in the database, so an
+    interrupted load is repeated by the next call.
+
+    :param scan_id: scan the results belong to
+    :type scan_id: int
+    :param catalog: events of the catalog, in pair-list order
+    :param trace_ids: trace ids of the results files
+    :param remove: delete a file once its rows are stored
+    :type remove: bool
+    :return: number of rows loaded
+    :rtype: int
+    """
+    if trace_ids is None:
+        trace_ids = _trace_ids()
+    imported = 0
+    for path in pending_files(scan_id):
+        try:
+            imported += import_results(
+                scan_id, catalog, path=path, trace_ids=trace_ids)
+        except (OSError, RuntimeError) as err:
+            logger.warning(
+                f'[rq:results] Cannot load {path.name}: {err}'
+            )
+            continue
+        if remove:
             try:
-                Path(candidate).unlink()
+                path.unlink()
             except OSError:
                 pass
     return imported
+
+
+def import_in_background(scan_id, catalog, stop_event, interval=30.0):
+    """
+    Load the results a scan hands over, until it hands no more.
+
+    This runs in its own process: the scan closes a results file
+    every few million pairs and renames it, and this loop loads the
+    closed files into the database while the scan keeps working, so
+    that a long run does not end with one huge load and keeps a
+    bounded amount of results on disk.
+
+    :param scan_id: scan the results belong to
+    :type scan_id: int
+    :param catalog: events of the catalog, in pair-list order
+    :param stop_event: set by the scan when it stops handing files over
+    :param interval: seconds between two looks at the output directory
+    :type interval: float
+    """
+    trace_ids = _read_meta(scan_id).get('trace_ids') or _trace_ids()
+    trace_ids = [str(trace_id) for trace_id in trace_ids]
+    while True:
+        _drain_pending_files(scan_id, catalog, trace_ids)
+        if stop_event.wait(interval):
+            _drain_pending_files(scan_id, catalog, trace_ids)
+            return
+
+
+def _drain_pending_files(scan_id, catalog, trace_ids):
+    """Load and remove the results files a scan has handed over."""
+    for path in pending_files(scan_id):
+        try:
+            rows = import_results(
+                scan_id, catalog, path=path, trace_ids=trace_ids)
+        except (OSError, RuntimeError) as err:
+            logger.warning(
+                f'[rq:results] Cannot load {path.name}: {err}'
+            )
+            time.sleep(60.0)
+            continue
+        try:
+            path.unlink()
+        except OSError:
+            continue
+        logger.info(
+            f'[rq:results] Loaded {rows:n} pairs from {path.name}'
+        )
 
 
 def has_results(scan_id):
@@ -508,7 +659,9 @@ def remove_results(scan_id):
     :param scan_id: scan whose results are deleted
     :type scan_id: int
     """
-    for path in (_results_path(scan_id), _results_meta_path(scan_id)):
+    paths = [_results_path(scan_id), _results_meta_path(scan_id)]
+    paths.extend(pending_files(scan_id))
+    for path in paths:
         if path is None:
             continue
         try:

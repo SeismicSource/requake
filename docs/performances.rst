@@ -84,9 +84,9 @@ the :doc:`output database <database_schemas>`, one row at a time.
 
 That process is no longer in the path of the scan: it appends the
 results to a flat file, which is sequential and costs a few
-microseconds per pair, and loads the file into the database at the end
-of the run (see :doc:`scan_catalog`).  A single row of
-the pair table, by contrast, costs a random write of a few pages: at
+microseconds per pair, and another process loads that file into the
+database while the scan runs (see :doc:`scan_catalog`).  A single row
+of the pair table, by contrast, costs a random write of a few pages: at
 billions of rows that alone holds a scan to a few thousand pairs per
 second, whatever the number of workers.
 

@@ -206,7 +206,12 @@ otherwise it is removed, since it takes tens of gigabytes.
 The results of the pairs are written to a second file in the same
 directory, ``results.bin``, and loaded into the database at the end of
 the scan, or at the beginning of the next one when a run is
-interrupted.  Writing one row per pair into a table of billions of
+interrupted.  Every few million pairs the scan closes the file and
+hands it over to a separate process, which loads it while the scan
+keeps working: the database then follows the run instead of growing in
+one go at the end, and the results on disk stay bounded.  Set
+``catalog_scan_import_in_background`` to ``False`` to keep the load for
+the end of the run.  Writing one row per pair into a table of billions of
 rows costs more than analyzing the pair, because the single process
 that stores the results updates a few random pages of the database for
 each of them; the flat file is written sequentially and costs a few

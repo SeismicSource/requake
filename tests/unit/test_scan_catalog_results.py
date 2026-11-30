@@ -10,6 +10,7 @@ Unit tests for the results file of a catalog scan.
     (https://www.gnu.org/licenses/gpl-3.0-standalone.html)
 """
 import tempfile
+import threading
 import unittest
 from argparse import Namespace
 from pathlib import Path
@@ -77,8 +78,12 @@ class TestResultsFile(unittest.TestCase):
         self.tmpdir = tempfile.TemporaryDirectory()
         self.saved = {
             key: config.get(key, MISSING)
-            for key in ('args', 'outdir', 'catalog_trace_id')
+            for key in (
+                'args', 'outdir', 'catalog_trace_id',
+                'catalog_scan_import_in_background',
+            )
         }
+        config['catalog_scan_import_in_background'] = False
         config['args'] = Namespace(outdir=self.tmpdir.name)
         config['outdir'] = self.tmpdir.name
         config['catalog_trace_id'] = [TRACE_ID]
@@ -153,6 +158,64 @@ class TestResultsFile(unittest.TestCase):
         self.assertEqual(read_cursor(1), 9)
         self.assertEqual(results_mod.reconcile_results(1), 3)
         self.assertEqual(read_cursor(1), 3)
+
+    def test_a_full_file_is_handed_to_the_importer(self):
+        """A file that reaches the rotation size is closed and renamed."""
+        with patch.object(results_mod, 'RESULTS_ROTATE_ROWS', 3):
+            writer = ResultsWriter(1)
+            _write_rows(writer, _rows(3))
+            writer.note_cursor(3)
+            self.assertEqual(writer.path.stat().st_size, 0)
+            rotated = results_mod.pending_files(1)
+            self.assertEqual(len(rotated), 1)
+            self.assertEqual(rotated[0].name, 'results-000001.bin')
+            writer.close()
+        rows = [row for _offset, rows in results_mod._chunks(rotated[0])
+                for row in rows]
+        self.assertEqual(len(rows), 3)
+        self.assertEqual(results_mod._read_meta(1)['samples'], [[0, 3]])
+
+    def test_handed_over_files_are_loaded_first(self):
+        """The closed files reach the database before the open one."""
+        catalog = [_event(index) for index in range(8)]
+        with patch.object(results_mod, 'RESULTS_ROTATE_ROWS', 3):
+            writer = ResultsWriter(1)
+            _write_rows(writer, _rows(3))
+            writer.note_cursor(3)
+            _write_rows(writer, _rows(2))
+            writer.close()
+        self.assertEqual(len(results_mod.pending_files(1)), 1)
+        loaded = []
+        with patch.object(
+            results_mod, 'write_pair_records',
+            side_effect=lambda pairs, scan_id, append: loaded.append(
+                len(pairs)),
+        ):
+            total = import_pending_results(1, catalog)
+        self.assertEqual(total, 5)
+        self.assertEqual(loaded, [3, 2])
+        self.assertFalse(results_mod.pending_files(1))
+        self.assertFalse(has_results(1))
+
+    def test_the_importer_loads_what_is_handed_over(self):
+        """The background loop drains the closed files and returns."""
+        catalog = [_event(index) for index in range(8)]
+        with patch.object(results_mod, 'RESULTS_ROTATE_ROWS', 3):
+            writer = ResultsWriter(1)
+            _write_rows(writer, _rows(3))
+            writer.note_cursor(3)
+            writer.close()
+        stop = threading.Event()
+        stop.set()
+        loaded = []
+        with patch.object(
+            results_mod, 'write_pair_records',
+            side_effect=lambda pairs, scan_id, append: loaded.append(
+                len(pairs)),
+        ):
+            results_mod.import_in_background(1, catalog, stop)
+        self.assertEqual(loaded, [3])
+        self.assertFalse(results_mod.pending_files(1))
 
     def test_a_clean_file_is_not_rescanned(self):
         """A restart trusts the length the last sync recorded."""

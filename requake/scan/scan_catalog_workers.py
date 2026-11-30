@@ -54,6 +54,7 @@ from .scan_catalog_results import (
     STATUS_NO_WAVEFORM,
     STATUS_OK,
     ResultsWriter,
+    import_in_background,
     import_pending_results,
 )
 from .scan_catalog_helpers import (
@@ -969,6 +970,56 @@ def _fill_initial_pending(
     return pending
 
 
+def _start_importer(scan_id, catalog, state):
+    """
+    Load the results of a scan in a process of its own.
+
+    The database has a single writer, so the load cannot be made
+    faster by running it beside the scan; what it buys is that the
+    scan never waits for it, and that the database is filled while
+    the scan runs instead of at the end.
+
+    :return: the importer process, or None when it is disabled
+    :rtype: multiprocessing.Process or None
+    """
+    if scan_id is None or not config.get(
+        'catalog_scan_import_in_background', True
+    ):
+        return None
+    stop_event = multiprocessing.get_context('fork').Event()
+    process = multiprocessing.get_context('fork').Process(
+        target=import_in_background,
+        args=(scan_id, catalog, stop_event),
+        name='rq-results-importer',
+        daemon=True,
+    )
+    try:
+        process.start()
+    except (OSError, ValueError) as err:
+        logger.warning(
+            '[rq:results] Cannot start the results importer, the '
+            f'results will be loaded at the end: {err}'
+        )
+        return None
+    state['importer'] = (process, stop_event)
+    return process
+
+
+def _stop_importer(state):
+    """Ask the importer to load what is left and stop."""
+    importer = state.pop('importer', None)
+    if importer is None:
+        return
+    process, stop_event = importer
+    stop_event.set()
+    process.join(timeout=3600.0)
+    if process.is_alive():
+        logger.warning(
+            '[rq:results] The results importer is still loading; the '
+            'next run will load what is left'
+        )
+
+
 def _store_results(catalog, state, results):
     """
     Load the results of a completed scan into the database.
@@ -984,6 +1035,7 @@ def _store_results(catalog, state, results):
     scan_id = state.get('scan_id')
     if scan_id is None:
         return
+    _stop_importer(state)
     import_pending_results(scan_id, catalog, remove=True)
 
 
@@ -1222,6 +1274,7 @@ def process_valid_pair_indices(
         state['result_trace_ids'] = results.trace_ids
         if cursor is not None:
             cursor.after_persist = results.note_cursor
+        _start_importer(scan_id, catalog, state)
     try:
         return _process_pairs_with_results(
             catalog,
@@ -1237,9 +1290,11 @@ def process_valid_pair_indices(
         )
     except BaseException:
         # The results file must survive an interrupted run: it holds
-        # the pairs analyzed since the last cursor was stored.
+        # the pairs analyzed since the last cursor was stored, and
+        # the next run loads what the importer did not.
         if results is not None:
             results.close()
+        _stop_importer(state)
         raise
 
 

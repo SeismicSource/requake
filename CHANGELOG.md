@@ -16,16 +16,13 @@ Copyright (c) 2021-2026 Claudio Satriano <satriano@ipgp.fr>
     scan of a large catalog starts in seconds;
   - the cached traces are kept in single precision, halving the memory
     of a worker;
-  - the results reach the database in one go at the end of the run,
-    instead of a row at a time during the scan;
+  - the results are written to a file and loaded in bulk, instead of
+    being inserted one row at a time while the scan works;
   - a scan no longer contacts the FDSN services when it starts, and no
     longer aborts when one is unreachable.
 - ``--resume`` starts where the scan stopped instead of rebuilding the
   pair list, which is kept next to the database; set
   ``catalog_scan_keep_pair_list`` to keep it when the scan completes.
-- The results of a scan reach the database at the end of the run, or at
-  the start of the next one when the run is interrupted: a kill loses
-  no pair, and a load that was interrupted is simply repeated.
 - New ``catalog_waveform_disk_cache_path`` option to keep the waveform
   cache outside the output directory, and new
   ``catalog_waveform_disk_cache_stage_dir`` to have a scan copy it to
