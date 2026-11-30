@@ -454,6 +454,7 @@ class _PairCursor:
         self.outstanding = {}
         self.persisted = int(start_index)
         self.last_write = time.monotonic()
+        self.after_persist = None
         self._write = write
 
     def submitted(self, start, length):
@@ -490,6 +491,8 @@ class _PairCursor:
             return
         flush()
         self._write(self.scan_id, value)
+        if self.after_persist is not None:
+            self.after_persist(value)
         self.persisted = value
         self.last_write = time.monotonic()
 
@@ -1217,6 +1220,8 @@ def process_valid_pair_indices(
     if results is not None:
         state['results'] = results
         state['result_trace_ids'] = results.trace_ids
+        if cursor is not None:
+            cursor.after_persist = results.note_cursor
     try:
         return _process_pairs_with_results(
             catalog,

@@ -128,6 +128,32 @@ class TestResultsFile(unittest.TestCase):
         self.assertEqual(chunks[0][0], good_length)
         self.assertEqual(len(chunks[0][1]), results_mod.RESULTS_FLUSH_ROWS)
 
+    def test_lost_rows_roll_the_position_back(self):
+        """A position that points past the file loses no pair."""
+        pair_list = PairListWriter(1)
+        pair_list.write_block(np.array([[0, 1], [1, 2]], dtype=np.int32))
+        pair_list.finish()
+        writer = ResultsWriter(1)
+        _write_rows(writer, _rows(5))
+        writer.sync()
+        writer.note_cursor(3)
+        writer.close()
+        good_length = writer.path.stat().st_size
+        writer = ResultsWriter(1)
+        _write_rows(writer, _rows(5))
+        writer.sync()
+        writer.note_cursor(9)
+        self.assertEqual(writer.path.stat().st_size, 2 * good_length)
+        writer.close()
+        # a crash kept only the first batch of the file
+        with open(writer.path, 'r+b') as fh:
+            fh.truncate(good_length)
+        from requake.scan.scan_catalog_pair_list import write_cursor
+        write_cursor(1, 9)
+        self.assertEqual(read_cursor(1), 9)
+        self.assertEqual(results_mod.reconcile_results(1), 3)
+        self.assertEqual(read_cursor(1), 3)
+
     def test_a_clean_file_is_not_rescanned(self):
         """A restart trusts the length the last sync recorded."""
         writer = ResultsWriter(1)

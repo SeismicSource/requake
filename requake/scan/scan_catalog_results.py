@@ -47,6 +47,9 @@ CHUNK_MAGIC = 0x52515253
 RESULTS_FLUSH_ROWS = 20_000
 # Batches loaded into the database per import chunk.
 IMPORT_BATCH_ROWS = 50_000
+# Pairs-to-length samples kept in the metadata: the position stored with
+# the results file has to be recoverable if the file loses its tail.
+CURSOR_SAMPLES = 40
 
 STATUS_OK = 0
 STATUS_NO_WAVEFORM = 1
@@ -184,6 +187,7 @@ class ResultsWriter:
         self.scan_id = int(scan_id)
         self.path = _results_path(self.scan_id)
         self.trace_ids = _trace_ids()
+        self.samples = _stored_samples(self.scan_id)
         self._buffer = []
         self._fh = None
         if self.path is None:
@@ -221,25 +225,44 @@ class ResultsWriter:
         length = meta.get('length')
         return length if isinstance(length, int) else -1
 
-    def _write_meta(self):
+    def _write_meta(self, length=None):
         """Store the description of the file next to it."""
         meta_path = _results_meta_path(self.scan_id)
         if meta_path is None:
             return
-        length = 0
-        if self._fh is not None:
-            self._fh.flush()
-            length = self._fh.tell()
+        if length is None:
+            length = 0
+            if self._fh is not None:
+                self._fh.flush()
+                length = self._fh.tell()
         meta = {
             'version': RESULTS_VERSION,
             'record_size': RECORD.size,
             'trace_ids': self.trace_ids,
             'length': length,
+            'samples': self.samples,
             'created_at': time.strftime('%Y-%m-%dT%H:%M:%S'),
         }
         _write_atomic(
             meta_path, json.dumps(meta, indent=2, sort_keys=True) + '\n',
         )
+
+    def note_cursor(self, cursor):
+        """
+        Record which pairs the file certifies, and how long it is.
+
+        The pair is the only way to tell, after the file lost a tail,
+        which position is still covered by the results it holds.
+
+        :param cursor: pair the scan may resume from
+        :type cursor: int
+        """
+        if self._fh is None:
+            return
+        self._fh.flush()
+        self.samples.append([self._fh.tell(), int(cursor)])
+        del self.samples[:-CURSOR_SAMPLES]
+        self._write_meta(length=self._fh.tell())
 
     def _write_batch(self):
         """Append the buffered rows to the file as one framed batch."""
@@ -282,6 +305,76 @@ class ResultsWriter:
         finally:
             self._fh.close()
             self._fh = None
+
+
+def _read_meta(scan_id):
+    """Return the stored metadata of a results file, or an empty dict."""
+    meta_path = _results_meta_path(scan_id)
+    if meta_path is None:
+        return {}
+    try:
+        meta = json.loads(Path(meta_path).read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return {}
+    return meta if isinstance(meta, dict) else {}
+
+
+def _stored_samples(scan_id):
+    """Return the pairs-to-length samples of a results file."""
+    samples = _read_meta(scan_id).get('samples') or []
+    return [
+        [int(sample[0]), int(sample[1])]
+        for sample in samples
+        if isinstance(sample, (list, tuple)) and len(sample) == 2
+    ]
+
+
+def reconcile_results(scan_id):
+    """
+    Make the results file and the saved position tell the same story.
+
+    A results file can be shorter than the last position the scan
+    stored, if a crash lost the data of a batch that had been flushed:
+    the position then points past rows that are not there any more.  It
+    is moved back to the last pair the file still certifies, so that the
+    pairs it covered are analyzed again instead of being skipped.
+
+    :param scan_id: scan whose results are checked
+    :type scan_id: int
+    :return: the pair the scan may resume from
+    :rtype: int
+    """
+    from .scan_catalog_pair_list import read_cursor, write_cursor
+    path = _results_path(scan_id)
+    if path is None or not path.exists():
+        return read_cursor(scan_id)
+    size = path.stat().st_size
+    stored_length = _read_meta(scan_id).get('length')
+    cursor = read_cursor(scan_id)
+    if size == stored_length:
+        return cursor
+    good_length = _valid_length(path)
+    if good_length < size:
+        logger.warning(
+            f'[rq:results] {path.name} was truncated at {good_length} of '
+            f'{size} bytes: its last rows are analyzed again'
+        )
+        with open(path, 'r+b') as fh:
+            fh.truncate(good_length)
+    if not isinstance(stored_length, int) or good_length >= stored_length:
+        return cursor
+    safe_cursor = 0
+    for length, sample_cursor in _stored_samples(scan_id):
+        if length <= good_length:
+            safe_cursor = max(safe_cursor, sample_cursor)
+    if safe_cursor < cursor:
+        logger.warning(
+            f'[rq:results] The results of scan {scan_id} reach pair '
+            f'{safe_cursor:n}, not {cursor:n}: resuming from there'
+        )
+        write_cursor(scan_id, safe_cursor)
+        return safe_cursor
+    return cursor
 
 
 def _row_to_pair_record(row, catalog, trace_ids):

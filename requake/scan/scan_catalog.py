@@ -56,6 +56,7 @@ from .scan_catalog_pair_list import (
 from .scan_catalog_results import (
     has_results,
     import_pending_results,
+    reconcile_results,
     remove_results,
 )
 from .scan_catalog_pairs import (
@@ -333,7 +334,10 @@ def _process_pairs(
                 valid_pair_idx, nevents,
             )
         )
-    start_index = read_cursor(scan_id) if (continue_scan and on_disk) else 0
+    start_index = 0
+    if continue_scan and on_disk:
+        reconcile_results(scan_id)
+        start_index = read_cursor(scan_id)
     start_index = min(start_index, candidate_npairs)
     if start_index:
         logger.info(

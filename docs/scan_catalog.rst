@@ -215,7 +215,10 @@ microseconds per pair.
 The file is only appended to, and every batch of it carries a checksum:
 a batch that a kill left half written is recognized and discarded, and
 the pairs it held are analyzed again, because the saved position never
-moves past the results that reached the disk.  Loading the file is
+moves past the results that reached the disk.  The position and the
+length of the file are stored together every 30 s: if a crash loses the
+last rows of the file, the position is moved back to the last pair the
+file still holds, so no pair is skipped.  Loading the file is
 idempotent, so a load that is interrupted is simply repeated, and the
 file is removed only once every row is in the database.
 

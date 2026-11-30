@@ -90,7 +90,9 @@ Copyright (c) 2021-2026 Claudio Satriano <satriano@ipgp.fr>
   database at the end of the run, or at the start of the next one if
   the run was interrupted.  Inserting a row per pair into a table of
   billions of rows was the slowest part of a large scan, and the file
-  is written sequentially in a few microseconds per pair.
+  is written sequentially in a few microseconds per pair.  The file
+  survives a kill: its batches are checksummed, and the saved position
+  never moves past the pairs that reached the disk.
 
 ## [0.8.5] - 2026-11-09
 
