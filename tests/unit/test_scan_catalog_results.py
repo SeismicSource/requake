@@ -217,6 +217,34 @@ class TestResultsFile(unittest.TestCase):
         self.assertEqual(loaded, [3])
         self.assertFalse(results_mod.pending_files(1))
 
+    def test_a_restart_hands_the_leftover_to_the_importer(self):
+        """What a killed run left open becomes a file to load."""
+        pair_list = PairListWriter(1)
+        pair_list.write_block(np.array([[0, 1]], dtype=np.int32))
+        pair_list.finish()
+        writer = ResultsWriter(1)
+        _write_rows(writer, _rows(4))
+        writer.sync()
+        writer.close()
+        from requake.scan.scan_catalog_pair_list import write_cursor
+        write_cursor(1, 4)
+        target = results_mod.hand_over_leftover(1)
+        self.assertIsNotNone(target)
+        self.assertFalse(results_mod.has_results(1))
+        self.assertEqual(
+            [path.name for path in results_mod.pending_files(1)],
+            ['results-000001.bin'],
+        )
+        meta = results_mod._read_meta(1)
+        self.assertEqual(meta['length'], 0)
+        self.assertEqual(meta['samples'], [])
+        self.assertEqual(read_cursor(1), 4)
+        self.assertEqual(results_mod.reconcile_results(1), 4)
+        writer = ResultsWriter(1)
+        self.assertEqual(writer.sequence, 1)
+        writer.close()
+        self.assertEqual(len(results_mod.pending_files(1)), 1)
+
     def test_a_clean_file_is_not_rescanned(self):
         """A restart trusts the length the last sync recorded."""
         writer = ResultsWriter(1)

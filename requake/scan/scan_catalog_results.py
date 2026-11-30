@@ -555,6 +555,52 @@ def import_pending_results(scan_id, catalog, remove=True):
     return imported
 
 
+def hand_over_leftover(scan_id):
+    """
+    Close the results a previous run left open, for the importer.
+
+    A run that is restarted would otherwise load what the previous
+    one stored before it resumes, which for a long run means hours
+    with the workers idle.  Renaming the file makes it a closed one
+    that the importer loads while the scan works.
+
+    :param scan_id: scan whose results are handed over
+    :type scan_id: int
+    :return: the file waiting to be loaded, or None
+    :rtype: Path or None
+    """
+    path = _results_path(scan_id)
+    if path is None or not path.exists() or path.stat().st_size == 0:
+        return None
+    sequence = _stored_sequence(scan_id) + 1
+    target = rotated_path(scan_id, sequence)
+    if target is None:
+        return None
+    try:
+        os.replace(path, target)
+    except OSError as err:
+        logger.warning(
+            f'[rq:results] Cannot hand over {path.name}: {err}'
+        )
+        return None
+    meta_path = _results_meta_path(scan_id)
+    if meta_path is not None:
+        meta = _read_meta(scan_id)
+        meta.update({'length': 0, 'samples': [], 'sequence': sequence})
+        try:
+            _write_atomic(
+                meta_path,
+                json.dumps(meta, indent=2, sort_keys=True) + '\n',
+            )
+        except OSError:
+            pass
+    logger.info(
+        f'[rq:results] Handed {target.name} to the importer: it is '
+        'loaded while the scan runs'
+    )
+    return target
+
+
 def import_pending_files(scan_id, catalog, trace_ids=None, remove=True):
     """
     Load the results files a scan handed over, in order.

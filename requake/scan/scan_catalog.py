@@ -54,8 +54,10 @@ from .scan_catalog_pair_list import (
     write_pair_list,
 )
 from .scan_catalog_results import (
+    hand_over_leftover,
     has_results,
     import_pending_results,
+    pending_files,
     reconcile_results,
     remove_results,
 )
@@ -316,7 +318,14 @@ def _process_pairs(
         f'[rq:scan] Valid-pair spatial grouping '
         f'completed in {format_duration(grouping_dt)}'
     )
-    if continue_scan and has_results(scan_id):
+    leftover = continue_scan and (
+        has_results(scan_id) or pending_files(scan_id)
+    )
+    if leftover and _import_in_background():
+        # A restart should not sit on the results of the previous run:
+        # the importer loads them while this run analyzes new pairs.
+        hand_over_leftover(scan_id)
+    elif leftover:
         # A previous run left results on disk: they are already counted
         # by the cursor, so they have to reach the database before the
         # scan decides what is left to do.
@@ -380,6 +389,11 @@ def _process_pairs(
         )
     log_memory_usage(prefix='[parent after processing]')
     return analyzed_npairs, skipped_npairs
+
+
+def _import_in_background():
+    """Return whether the results are loaded while the scan runs."""
+    return bool(config.get('catalog_scan_import_in_background', True))
 
 
 def _select_scan_action(catalog_id, params_hash):
