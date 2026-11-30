@@ -23,7 +23,6 @@ Copyright (c) 2021-2026 Claudio Satriano <satriano@ipgp.fr>
 - ``--resume`` starts where the scan stopped instead of rebuilding the
   pair list, which is kept next to the database; set
   ``catalog_scan_keep_pair_list`` to keep it when the scan completes.
-  The list now takes about one byte per pair instead of eight.
 - New ``catalog_waveform_disk_cache_path`` option to keep the waveform
   cache outside the output directory, and new
   ``catalog_waveform_disk_cache_stage_dir`` to have a scan copy it to

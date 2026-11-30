@@ -198,8 +198,8 @@ every 30 s.  The list is stored compactly: the events of a
 neighbourhood are close along the spatial curve, so the second index of
 a pair is recorded as the distance from the previous one, in one byte
 per pair, and a small index next to it holds the start of each group.
-Ten billion pairs need about ten gigabytes instead of eighty, and the
-scan still reads the list from any pair it needs.
+Ten billion pairs need about ten gigabytes, and the scan still reads
+the list from any pair it needs.
 
 Resuming a large scan therefore does not rebuild the pair list, which
 takes tens of minutes on a catalog of several hundred thousand events,

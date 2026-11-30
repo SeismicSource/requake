@@ -29,6 +29,9 @@ One to three lines per entry, wrapped like the rest of the file.
 - Mention a new option when users need it to get the new behaviour, and
   leave its default, its values and its caveats to `docs/`, which the
   entry can point to.
+- Compare with the last release, not with the work in progress: a
+  feature introduced in this release is described once, by what it gives
+  the user, and not again each time it is refined before the release.
 - Drop what only matters to the code: pragmas, caches, locks, data
   structures, function names, and measurements taken while developing.
 
