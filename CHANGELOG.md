@@ -85,6 +85,12 @@ Copyright (c) 2021-2026 Claudio Satriano <satriano@ipgp.fr>
   statements per pair, which was the bulk of the time of a large scan.
   It also gets a 256 MB page cache, which the default of 2 MB could not
   hold even one batch of pairs.
+- ``scan catalog`` appends the results of its pairs to
+  ``OUTDIR/scan_<id>_pairs/results.bin`` and loads them into the
+  database at the end of the run, or at the start of the next one if
+  the run was interrupted.  Inserting a row per pair into a table of
+  billions of rows was the slowest part of a large scan, and the file
+  is written sequentially in a few microseconds per pair.
 
 ## [0.8.5] - 2026-11-09
 

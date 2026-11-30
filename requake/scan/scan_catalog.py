@@ -53,6 +53,11 @@ from .scan_catalog_pair_list import (
     remove_pair_list,
     write_pair_list,
 )
+from .scan_catalog_results import (
+    has_results,
+    import_pending_results,
+    remove_results,
+)
 from .scan_catalog_pairs import (
     build_valid_pair_indices,
     load_existing_pair_ids,
@@ -310,6 +315,11 @@ def _process_pairs(
         f'[rq:scan] Valid-pair spatial grouping '
         f'completed in {format_duration(grouping_dt)}'
     )
+    if continue_scan and has_results(scan_id):
+        # A previous run left results on disk: they are already counted
+        # by the cursor, so they have to reach the database before the
+        # scan decides what is left to do.
+        import_pending_results(scan_id, catalog)
     skipped_npairs = 0
     stored_npairs = _stored_pair_count(scan_id) if continue_scan else None
     needs_mask = continue_scan and not reused and on_disk
@@ -443,6 +453,7 @@ def scan_catalog():
         # A replacement scans every pair again, so the list it starts
         # from must be the full one and not the remainder of a resume.
         remove_pair_list(scan_id)
+        remove_results(scan_id)
         logger.info(f'[rq:scan] Replacing scan {scan_id}')
     elif continue_scan:
         logger.info(f'[rq:scan] Continuing scan {scan_id}')
@@ -494,6 +505,8 @@ def scan_catalog():
             # The scan is done: nothing will resume it, and the list of
             # pairs of a large catalog takes tens of gigabytes.
             remove_pair_list(scan_id)
+        if status == SCAN_STATUS_COMPLETE:
+            remove_results(scan_id)
     logger.info(f'[rq:scan] Processed {npairs:n} event pairs')
     logger.info(
         f'[rq:scan] Done! Scan {scan_id} written to: {display_db_path()}'

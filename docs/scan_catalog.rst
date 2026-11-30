@@ -203,6 +203,22 @@ again; storing a pair replaces it, so the result is unchanged.  Set
 scan completes, e.g. to reuse it for a scan with the same parameters;
 otherwise it is removed, since it takes tens of gigabytes.
 
+The results of the pairs are written to a second file in the same
+directory, ``results.bin``, and loaded into the database at the end of
+the scan, or at the beginning of the next one when a run is
+interrupted.  Writing one row per pair into a table of billions of
+rows costs more than analyzing the pair, because the single process
+that stores the results updates a few random pages of the database for
+each of them; the flat file is written sequentially and costs a few
+microseconds per pair.
+
+The file is only appended to, and every batch of it carries a checksum:
+a batch that a kill left half written is recognized and discarded, and
+the pairs it held are analyzed again, because the saved position never
+moves past the results that reached the disk.  Loading the file is
+idempotent, so a load that is interrupted is simply repeated, and the
+file is removed only once every row is in the database.
+
 
 Slurm clusters
 --------------

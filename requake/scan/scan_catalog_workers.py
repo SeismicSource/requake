@@ -30,7 +30,6 @@ from ..config.utils import log_once
 from ..database.pairs import (
     PairRecord,
     close_pair_write_connection,
-    write_pair_records,
 )
 from ..wfcache.storage import is_cache_staged, set_cache_read_only
 from ..waveforms import (
@@ -50,6 +49,12 @@ from .parallel_diagnostics import (
     parallel_log_result_buffer,
     parallel_log_sqlite_info,
     parallel_rss_gb,
+)
+from .scan_catalog_results import (
+    STATUS_NO_WAVEFORM,
+    STATUS_OK,
+    ResultsWriter,
+    import_pending_results,
 )
 from .scan_catalog_helpers import (
     init_pair_processing_state,
@@ -632,47 +637,65 @@ def _max_pending_futures(nprocs):
     )
 
 
-def _result_to_pair_record(catalog, result):
-    """Convert a worker result tuple to PairRecord and timings."""
-    (status, idx1, idx2, trace_id, lag_samples, cc_max,
-     sampling_rate_hz, fetch_dt, crosscorr_dt, message) = result
-    if status == _RESULT_OK:
-        pair_record = PairRecord(
-            catalog[idx1],
-            catalog[idx2],
-            trace_id,
-            lag_samples,
-            cc_max,
-            sampling_rate_hz,
-        )
-        return pair_record, fetch_dt, crosscorr_dt
-    if message:
+def _result_to_row(result, state):
+    """Convert a worker result tuple to a results-file row and timings."""
+    status = result[0]
+    message = result[-1]
+    if status != _RESULT_OK and message:
         if status == _RESULT_ERROR:
             logger.warning(f'[rq:worker] {message}')
         else:
             log_once(logger, 'debug', message)
-    pair_record = PairRecord(
-        catalog[idx1],
-        catalog[idx2],
-        trace_id,
-        None,
-        None,
+    return _result_row(result, state), result[-3], result[-2]
+
+
+def _trace_index(state, trace_id):
+    """Return the position of a trace id in the results file header."""
+    trace_ids = state.get('result_trace_ids') or ()
+    try:
+        return trace_ids.index(trace_id)
+    except ValueError:
+        return 0
+
+
+def _result_row(result, state):
+    """Build the results-file row of a worker result tuple."""
+    (status, idx1, idx2, trace_id, lag_samples, cc_max,
+     sampling_rate_hz) = result[:7]
+    return (
+        status,
+        _trace_index(state, trace_id),
+        idx1,
+        idx2,
+        lag_samples,
+        cc_max,
+        sampling_rate_hz,
     )
-    return pair_record, fetch_dt, crosscorr_dt
 
 
-def _flush_pair_batch_if_needed(batch_of_pairs, scan_id):
-    """Flush pair batch when it reaches the configured chunk size."""
-    if len(batch_of_pairs) >= PAIR_WRITE_BATCH_ROWS:
-        t_start = time.monotonic()
-        write_pair_records(batch_of_pairs, scan_id, append=True)
-        dt = time.monotonic() - t_start
-        if dt > 1.0:
-            logger.warning(
-                '[rq:perf] Slow pair DB write: dt=%.1fs n_pairs=%d',
-                dt, len(batch_of_pairs),
-            )
+def _hand_pending_rows(batch_of_pairs, state):
+    """Give the pending result rows to the results file."""
+    results = state.get('results')
+    if results is None:
         batch_of_pairs.clear()
+        return
+    t_start = time.monotonic()
+    for row in batch_of_pairs:
+        results.append(row)
+    count = len(batch_of_pairs)
+    batch_of_pairs.clear()
+    dt = time.monotonic() - t_start
+    if dt > 1.0:
+        logger.warning(
+            '[rq:perf] Slow results write: dt=%.1fs n_pairs=%d',
+            dt, count,
+        )
+
+
+def _flush_pair_batch_if_needed(batch_of_pairs, state):
+    """Hand the pending result rows to the results file when it is full."""
+    if len(batch_of_pairs) >= PAIR_WRITE_BATCH_ROWS:
+        _hand_pending_rows(batch_of_pairs, state)
 
 
 def _finalize_pair_processing(
@@ -683,8 +706,7 @@ def _finalize_pair_processing(
     waveform_pair,
 ):
     """Flush pending rows and emit final processing logs."""
-    if batch_of_pairs:
-        write_pair_records(batch_of_pairs, state['scan_id'], append=True)
+    _hand_pending_rows(batch_of_pairs, state)
     if pbar is not None:
         pbar.close()
     elif npairs > 0:
@@ -707,7 +729,9 @@ def _finalize_pair_processing(
     log_cache_stats(waveform_pair)
 
 
-def _process_and_store_pair(pair, waveform_pair, batch_of_pairs, state):
+def _process_and_store_pair(
+    pair, indices, waveform_pair, batch_of_pairs, state,
+):
     """Process one pair and update batch/state counters."""
     pair_out, fetch_dt, crosscorr_dt = _process_pair(pair, waveform_pair)
     state['waveform_fetch_time'] += fetch_dt
@@ -715,15 +739,26 @@ def _process_and_store_pair(pair, waveform_pair, batch_of_pairs, state):
     state['window_pair_count'] += 1
     state['window_fetch_time'] += fetch_dt
     state['window_crosscorr_time'] += crosscorr_dt
-    batch_of_pairs.append(pair_out)
-    _flush_pair_batch_if_needed(batch_of_pairs, state['scan_id'])
+    batch_of_pairs.append((
+        STATUS_OK,
+        _trace_index(state, pair_out.trace_id),
+        indices[0],
+        indices[1],
+        pair_out.lag_samples,
+        pair_out.cc_max,
+        pair_out.sampling_rate_hz,
+    ))
+    _flush_pair_batch_if_needed(batch_of_pairs, state)
 
 
-def _process_candidate_pair(pair, waveform_pair, batch_of_pairs, state):
+def _process_candidate_pair(
+    pair, indices, waveform_pair, batch_of_pairs, state,
+):
     """Process one candidate pair and handle waveform-level errors."""
     try:
         _process_and_store_pair(
             pair,
+            indices,
             waveform_pair,
             batch_of_pairs,
             state,
@@ -733,10 +768,16 @@ def _process_candidate_pair(pair, waveform_pair, batch_of_pairs, state):
         rq_exit(1)
     except NoWaveformError as msg:
         log_once(logger, 'debug', msg)
-        batch_of_pairs.append(
-            PairRecord(pair[0], pair[1], pair[0].trace_id, None, None)
-        )
-        _flush_pair_batch_if_needed(batch_of_pairs, state['scan_id'])
+        batch_of_pairs.append((
+            STATUS_NO_WAVEFORM,
+            _trace_index(state, pair[0].trace_id),
+            indices[0],
+            indices[1],
+            None,
+            None,
+            None,
+        ))
+        _flush_pair_batch_if_needed(batch_of_pairs, state)
 
 
 def _handle_one_result(
@@ -749,16 +790,14 @@ def _handle_one_result(
     batch_of_pairs,
 ):
     """Update counters and batch from one pair result tuple."""
-    pair_record, fetch_dt, crosscorr_dt = _result_to_pair_record(
-        catalog, result,
-    )
+    _row, fetch_dt, crosscorr_dt = _result_to_row(result, state)
     state['waveform_fetch_time'] += fetch_dt
     state['crosscorr_time'] += crosscorr_dt
     state['window_pair_count'] += 1
     state['window_fetch_time'] += fetch_dt
     state['window_crosscorr_time'] += crosscorr_dt
-    batch_of_pairs.append(pair_record)
-    _flush_pair_batch_if_needed(batch_of_pairs, state['scan_id'])
+    batch_of_pairs.append(_row)
+    _flush_pair_batch_if_needed(batch_of_pairs, state)
     total_analyzed[0] += 1
     update_noninteractive_progress(
         state, cache_stats, show_pbar, total_analyzed[0],
@@ -890,13 +929,12 @@ def _handle_done_futures(
 
 
 def _batch_flusher(batch_of_pairs, state):
-    """Return a callable writing the pending pair rows to the database."""
+    """Return a callable making the pending result rows durable."""
     def _flush():
-        if batch_of_pairs:
-            write_pair_records(
-                batch_of_pairs, state['scan_id'], append=True,
-            )
-            batch_of_pairs.clear()
+        _hand_pending_rows(batch_of_pairs, state)
+        results = state.get('results')
+        if results is not None:
+            results.sync()
     return _flush
 
 
@@ -926,6 +964,24 @@ def _fill_initial_pending(
         if cursor is not None:
             cursor.submitted(block_start, len(idx_block))
     return pending
+
+
+def _store_results(catalog, state, results):
+    """
+    Load the results of a completed scan into the database.
+
+    The file is removed only once every row is stored, so a run that is
+    interrupted while loading is completed by the next one.
+
+    :param catalog: events of the catalog, in the order of the pair list
+    :param state: state of the pair processing
+    :param results: writer of the results file
+    """
+    results.close()
+    scan_id = state.get('scan_id')
+    if scan_id is None:
+        return
+    import_pending_results(scan_id, catalog, remove=True)
 
 
 def _process_pair_chunk(
@@ -1003,6 +1059,7 @@ def _process_pair_chunk(
             logger.info(
                 '[rq:scan] Interrupted by user. Aborting parallel scan...'
             )
+            _hand_pending_rows(batch_of_pairs, state)
             rq_exit(1, abort=True)
         except BrokenProcessPool as err:
             logger.info(
@@ -1012,6 +1069,7 @@ def _process_pair_chunk(
             logger.debug(
                 f'[rq:scan] Broken process pool details: {err}'
             )
+            _hand_pending_rows(batch_of_pairs, state)
             rq_exit(1, abort=True)
     pool_shutdown = time.monotonic() - t_pool_create
     _emit_chunk_diagnostics(
@@ -1155,8 +1213,46 @@ def process_valid_pair_indices(
     state['slurm_context'] = slurm_context or {}
     show_pbar, pbar = init_progress_bar(state)
     cursor = _make_pair_cursor(scan_id, start_index)
+    results = ResultsWriter(scan_id) if scan_id is not None else None
+    if results is not None:
+        state['results'] = results
+        state['result_trace_ids'] = results.trace_ids
+    try:
+        return _process_pairs_with_results(
+            catalog,
+            valid_pair_idx,
+            npairs,
+            state,
+            show_pbar,
+            pbar,
+            nprocs=nprocs,
+            start_index=start_index,
+            cursor=cursor,
+            results=results,
+        )
+    except BaseException:
+        # The results file must survive an interrupted run: it holds
+        # the pairs analyzed since the last cursor was stored.
+        if results is not None:
+            results.close()
+        raise
+
+
+def _process_pairs_with_results(
+    catalog,
+    valid_pair_idx,
+    npairs,
+    state,
+    show_pbar,
+    pbar,
+    nprocs=1,
+    start_index=0,
+    cursor=None,
+    results=None,
+):
+    """Process the pairs, keeping the results on disk until the end."""
     if nprocs > 1 and npairs > 0:
-        return _process_valid_pair_indices_parallel(
+        analyzed_pairs = _process_valid_pair_indices_parallel(
             catalog,
             valid_pair_idx,
             npairs,
@@ -1166,12 +1262,45 @@ def process_valid_pair_indices(
             start_index=start_index,
             cursor=cursor,
         )
+        if results is not None:
+            _store_results(catalog, state, results)
+        return analyzed_pairs
     _set_cache_read_only()
     waveform_pair = WaveformPair()
     _use_processed_cache(_effective_worker_cache_size(1))
     batch_of_pairs = []
     analyzed_pairs = 0
     pairs = valid_pair_idx[start_index:start_index + npairs]
+    try:
+        analyzed_pairs = _process_pairs_in_order(
+            pairs, catalog, state, show_pbar, pbar, cursor,
+            batch_of_pairs, waveform_pair,
+        )
+    except BaseException:
+        _hand_pending_rows(batch_of_pairs, state)
+        raise
+    _finalize_pair_processing(
+        batch_of_pairs,
+        pbar,
+        analyzed_pairs,
+        state,
+        waveform_pair,
+    )
+    if cursor is not None:
+        cursor.maybe_persist(
+            _batch_flusher(batch_of_pairs, state), force=True,
+        )
+    if results is not None:
+        _store_results(catalog, state, results)
+    return analyzed_pairs
+
+
+def _process_pairs_in_order(
+    pairs, catalog, state, show_pbar, pbar, cursor, batch_of_pairs,
+    waveform_pair,
+):
+    """Process the pairs of a serial scan in order."""
+    analyzed_pairs = 0
     for processed, (idx1, idx2) in enumerate(pairs, start=1):
         update_noninteractive_progress(
             state,
@@ -1185,6 +1314,7 @@ def process_valid_pair_indices(
             pbar.update()
         _process_candidate_pair(
             pair,
+            (idx1, idx2),
             waveform_pair,
             batch_of_pairs,
             state,
@@ -1192,15 +1322,4 @@ def process_valid_pair_indices(
         if cursor is not None:
             cursor.advance(processed)
             cursor.maybe_persist(_batch_flusher(batch_of_pairs, state))
-    _finalize_pair_processing(
-        batch_of_pairs,
-        pbar,
-        analyzed_pairs,
-        state,
-        waveform_pair,
-    )
-    if cursor is not None:
-        cursor.maybe_persist(
-            _batch_flusher(batch_of_pairs, state), force=True,
-        )
     return analyzed_pairs

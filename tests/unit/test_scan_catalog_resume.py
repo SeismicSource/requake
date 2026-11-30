@@ -73,6 +73,20 @@ class _FakeFuture:
         return self._result
 
 
+class _RecordingResults:
+    """Results-writer stub counting the rows it receives."""
+
+    def __init__(self):
+        self.rows = 0
+
+    def append(self, row):
+        del row
+        self.rows += 1
+
+    def sync(self):
+        pass
+
+
 class _RecordingExecutor:
     """Executor stub recording max in-flight submissions."""
 
@@ -238,9 +252,6 @@ class TestScanCatalogResume(unittest.TestCase):
             WORKERS_MODULE,
             'WaveformPair',
             return_value=MagicMock(),
-        ), patch.object(
-            WORKERS_MODULE,
-            'write_pair_records',
         ):
             process_valid_pair_indices(
                 catalog=[],
@@ -824,6 +835,8 @@ class TestScanCatalogResume(unittest.TestCase):
             'start_time': 0.0,
         }
         flush_lengths = []
+        written = _RecordingResults()
+        state['results'] = written
 
         def _fake_wait(pending, return_when):
             del return_when
@@ -831,10 +844,6 @@ class TestScanCatalogResume(unittest.TestCase):
             pending.remove(future)
             future._executor.pending.remove(future)
             return {future}, pending
-
-        def _record_write_pair_records(pairs, scan_id, append=True):
-            del scan_id, append
-            flush_lengths.append(len(pairs))
 
         def _record_finalize(batch_of_pairs, pbar, npairs, state_arg, cache):
             del pbar, npairs, state_arg, cache
@@ -861,10 +870,6 @@ class TestScanCatalogResume(unittest.TestCase):
             'update_noninteractive_progress',
         ), patch.object(
             WORKERS_MODULE,
-            'write_pair_records',
-            side_effect=_record_write_pair_records,
-        ), patch.object(
-            WORKERS_MODULE,
             '_finalize_pair_processing',
             side_effect=_record_finalize,
         ):
@@ -877,7 +882,7 @@ class TestScanCatalogResume(unittest.TestCase):
                 pbar=None,
             )
         self.assertEqual(
-            flush_lengths[0], WORKERS_MODULE.PAIR_WRITE_BATCH_ROWS)
+            written.rows, WORKERS_MODULE.PAIR_WRITE_BATCH_ROWS)
         self.assertEqual(flush_lengths[-1], 200)
 
     def test_silence_worker_console_logging(self):

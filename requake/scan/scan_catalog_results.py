@@ -1,0 +1,424 @@
+# -*- coding: utf8 -*-
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""
+Storage of the per-pair results of a catalog scan.
+
+Writing one row per pair into the SQLite database costs far more than
+computing the pair: on a network filesystem an ``INSERT OR REPLACE``
+into a table of billions of rows updates a few random pages, and the
+scan is single-threaded on the writer.  The results of a scan are
+therefore appended to a flat file, which is sequential, and loaded into
+the database in batches.
+
+Each batch is framed with a header and a CRC, so that a truncated tail
+is recognized and discarded instead of being loaded as garbage.  The
+file is only ever appended to: a restart keeps what a previous run
+wrote.
+
+:copyright:
+    2021-2026 Claudio Satriano <satriano@ipgp.fr>
+:license:
+    GNU General Public License v3.0 or later
+    (https://www.gnu.org/licenses/gpl-3.0-standalone.html)
+"""
+import json
+import logging
+import os
+import struct
+import time
+import zlib
+from pathlib import Path
+
+from ..database.pairs import PairRecord, write_pair_records
+from .scan_catalog_pair_list import _write_atomic, pair_list_dir
+
+logger = logging.getLogger(__name__.rsplit('.', maxsplit=1)[-1])
+
+RESULTS_VERSION = 1
+RESULTS_NAME = 'results.bin'
+RESULTS_META_NAME = 'results.json'
+# status, trace_id index, first event, second event, lag, cc, sampling rate
+RECORD = struct.Struct('<BBiiiff')
+CHUNK_HEADER = struct.Struct('<II')
+CHUNK_CRC = struct.Struct('<I')
+CHUNK_MAGIC = 0x52515253
+# Rows written before a batch is flushed to the file.  Each row is about
+# two dozen bytes, so a batch is a few hundred kilobytes.
+RESULTS_FLUSH_ROWS = 20_000
+# Batches loaded into the database per import chunk.
+IMPORT_BATCH_ROWS = 50_000
+
+STATUS_OK = 0
+STATUS_NO_WAVEFORM = 1
+STATUS_ERROR = 2
+
+
+def _results_path(scan_id):
+    """Return the path of the results file of a scan."""
+    directory = pair_list_dir(scan_id)
+    return None if directory is None else directory / RESULTS_NAME
+
+
+def _results_meta_path(scan_id):
+    """Return the path of the results metadata file of a scan."""
+    directory = pair_list_dir(scan_id)
+    return None if directory is None else directory / RESULTS_META_NAME
+
+
+def _trace_ids():
+    """Return the ordered trace ids a scan stores results for."""
+    from ..config import config
+    traceid = getattr(getattr(config, 'args', None), 'traceid', None)
+    if traceid is not None:
+        return [str(traceid)]
+    trace_ids = getattr(config, 'catalog_trace_id', None) or []
+    return [str(trace_id) for trace_id in trace_ids]
+
+
+def _pack_row(row):
+    """Pack one result row into its binary form."""
+    status, trace_index, idx1, idx2, lag, cc_max, sampling_rate = row
+    return RECORD.pack(
+        int(status),
+        int(trace_index),
+        int(idx1),
+        int(idx2),
+        0 if lag is None else int(lag),
+        0.0 if cc_max is None else float(cc_max),
+        0.0 if sampling_rate is None else float(sampling_rate),
+    )
+
+
+def _unpack_row(payload, offset):
+    """Unpack one result row from a batch payload."""
+    fields = RECORD.unpack_from(payload, offset)
+    status, trace_index, idx1, idx2, lag, cc_max, sampling_rate = fields
+    if status != STATUS_OK:
+        lag = cc_max = sampling_rate = None
+    elif sampling_rate == 0.0:
+        sampling_rate = None
+    return (status, trace_index, idx1, idx2, lag, cc_max, sampling_rate)
+
+
+def _chunks(path):
+    """
+    Yield ``(offset, rows)`` for every complete batch of a results file.
+
+    Stops at the first incomplete or corrupt batch: the file is only
+    appended to, so a damaged batch can only be the last one, left by a
+    process that was killed.
+
+    :param path: results file
+    :type path: Path
+    """
+    if path is None or not path.exists():
+        return
+    size = path.stat().st_size
+    with open(path, 'rb') as fh:
+        offset = 0
+        while offset < size:
+            fh.seek(offset)
+            header = fh.read(CHUNK_HEADER.size)
+            if len(header) < CHUNK_HEADER.size:
+                logger.warning(
+                    '[rq:results] Discarding the truncated tail of '
+                    f'{path.name}: {size - offset} bytes'
+                )
+                return
+            magic, count = CHUNK_HEADER.unpack(header)
+            if magic != CHUNK_MAGIC:
+                logger.warning(
+                    '[rq:results] Discarding the unreadable tail of '
+                    f'{path.name} at byte {offset}'
+                )
+                return
+            payload_size = count * RECORD.size
+            payload = fh.read(payload_size)
+            crc = fh.read(CHUNK_CRC.size)
+            if (
+                len(payload) < payload_size
+                or len(crc) < CHUNK_CRC.size
+            ):
+                logger.warning(
+                    '[rq:results] Discarding the truncated tail of '
+                    f'{path.name}: {size - offset} bytes'
+                )
+                return
+            if zlib.crc32(payload) != CHUNK_CRC.unpack(crc)[0]:
+                logger.warning(
+                    '[rq:results] Discarding the corrupt tail of '
+                    f'{path.name} at byte {offset}'
+                )
+                return
+            rows = [
+                _unpack_row(payload, index * RECORD.size)
+                for index in range(count)
+            ]
+            offset += CHUNK_HEADER.size + payload_size + CHUNK_CRC.size
+            yield offset, rows
+
+
+def _valid_length(path):
+    """Return the length of the results file up to its last good batch."""
+    length = 0
+    for offset, _rows in _chunks(path):
+        length = offset
+    return length
+
+
+class ResultsWriter:
+    """
+    Append the results of a catalog scan to a flat file.
+
+    The file is durable once :meth:`sync` returns, which is what a scan
+    must do before it stores a resume position that skips the results.
+    """
+
+    def __init__(self, scan_id):
+        """
+        Open the results file of a scan for appending.
+
+        :param scan_id: scan the results belong to
+        :type scan_id: int
+        """
+        self.scan_id = int(scan_id)
+        self.path = _results_path(self.scan_id)
+        self.trace_ids = _trace_ids()
+        self._buffer = []
+        self._fh = None
+        if self.path is None:
+            return
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._drop_partial_tail()
+        self._fh = open(self.path, 'ab')
+        self._write_meta()
+
+    def _drop_partial_tail(self):
+        """Cut the file back to its last complete batch."""
+        if not self.path.exists():
+            return
+        size = self.path.stat().st_size
+        if size in (0, self._stored_length()):
+            return
+        good_length = _valid_length(self.path)
+        logger.warning(
+            f'[rq:results] {self.path.name} was truncated at '
+            f'{good_length} of {size} bytes: the rows after it, from a '
+            'run that was killed, are analyzed again'
+        )
+        with open(self.path, 'r+b') as fh:
+            fh.truncate(good_length)
+
+    def _stored_length(self):
+        """Return the file length recorded by the last sync."""
+        meta_path = _results_meta_path(self.scan_id)
+        if meta_path is None:
+            return -1
+        try:
+            meta = json.loads(Path(meta_path).read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            return -1
+        length = meta.get('length')
+        return length if isinstance(length, int) else -1
+
+    def _write_meta(self):
+        """Store the description of the file next to it."""
+        meta_path = _results_meta_path(self.scan_id)
+        if meta_path is None:
+            return
+        length = 0
+        if self._fh is not None:
+            self._fh.flush()
+            length = self._fh.tell()
+        meta = {
+            'version': RESULTS_VERSION,
+            'record_size': RECORD.size,
+            'trace_ids': self.trace_ids,
+            'length': length,
+            'created_at': time.strftime('%Y-%m-%dT%H:%M:%S'),
+        }
+        _write_atomic(
+            meta_path, json.dumps(meta, indent=2, sort_keys=True) + '\n',
+        )
+
+    def _write_batch(self):
+        """Append the buffered rows to the file as one framed batch."""
+        if self._fh is None or not self._buffer:
+            return
+        payload = b''.join(_pack_row(row) for row in self._buffer)
+        self._fh.write(CHUNK_HEADER.pack(CHUNK_MAGIC, len(self._buffer)))
+        self._fh.write(payload)
+        self._fh.write(CHUNK_CRC.pack(zlib.crc32(payload)))
+        self._fh.flush()
+        self._buffer.clear()
+
+    def append(self, row):
+        """
+        Append one result row, writing a batch when it is full.
+
+        :param row: ``(status, trace_index, idx1, idx2, lag, cc, sr)``
+        :type row: tuple
+        """
+        if self._fh is None:
+            return
+        self._buffer.append(row)
+        if len(self._buffer) >= RESULTS_FLUSH_ROWS:
+            self._write_batch()
+
+    def sync(self):
+        """Flush the buffered rows and make the file durable."""
+        if self._fh is None:
+            return
+        self._write_batch()
+        os.fsync(self._fh.fileno())
+        self._write_meta()
+
+    def close(self):
+        """Flush and close the file."""
+        if self._fh is None:
+            return
+        try:
+            self.sync()
+        finally:
+            self._fh.close()
+            self._fh = None
+
+
+def _row_to_pair_record(row, catalog, trace_ids):
+    """Build a PairRecord from a stored result row."""
+    _status, trace_index, idx1, idx2, lag, cc_max, sampling_rate = row
+    try:
+        trace_id = trace_ids[trace_index]
+    except IndexError:
+        trace_id = trace_ids[0] if trace_ids else ''
+    return PairRecord(
+        catalog[idx1],
+        catalog[idx2],
+        trace_id,
+        None if lag is None else int(lag),
+        cc_max,
+        sampling_rate,
+    )
+
+
+def import_results(scan_id, catalog, path=None, trace_ids=None):
+    """
+    Load the results file of a scan into its database.
+
+    The rows are written with ``INSERT OR REPLACE``, so importing the
+    same file twice is harmless: an interrupted import is simply run
+    again.
+
+    :param scan_id: scan the results belong to
+    :type scan_id: int
+    :param catalog: events of the catalog, in the order of the pair list
+    :param path: results file; defaults to the one of *scan_id*
+    :type path: Path or None
+    :param trace_ids: trace ids of the results file
+    :type trace_ids: list or None
+    :return: number of rows loaded
+    :rtype: int
+    """
+    if path is None:
+        path = _results_path(scan_id)
+    if trace_ids is None:
+        trace_ids = _trace_ids()
+    imported = 0
+    try:
+        imported = _import_chunks(scan_id, catalog, path, trace_ids)
+    except IndexError as err:
+        raise RuntimeError(
+            f'The results file {Path(path).name} of scan {scan_id} '
+            'refers to events outside its catalog: it was written by a '
+            'scan with different parameters'
+        ) from err
+    return imported
+
+
+def _import_chunks(scan_id, catalog, path, trace_ids):
+    """Load every batch of a results file into the database."""
+    imported = 0
+    for _offset, rows in _chunks(path):
+        # Sorting by event id turns the random page writes of an
+        # indexed insert into a run of neighbouring leaves.
+        rows.sort(key=lambda row: (row[2], row[3]))
+        for start in range(0, len(rows), IMPORT_BATCH_ROWS):
+            batch = rows[start:start + IMPORT_BATCH_ROWS]
+            records = [
+                _row_to_pair_record(row, catalog, trace_ids)
+                for row in batch
+            ]
+            write_pair_records(records, scan_id, append=True)
+            imported += len(records)
+    return imported
+
+
+def import_pending_results(scan_id, catalog, remove=True):
+    """
+    Load into the database the results a previous run left on disk.
+
+    :param scan_id: scan the results belong to
+    :type scan_id: int
+    :param catalog: events of the catalog, in the order of the pair list
+    :param remove: delete the file once the rows are stored
+    :type remove: bool
+    :return: number of rows loaded
+    :rtype: int
+    """
+    path = _results_path(scan_id)
+    if path is None or not path.exists() or path.stat().st_size == 0:
+        return 0
+    meta_path = _results_meta_path(scan_id)
+    trace_ids = _trace_ids()
+    try:
+        meta = json.loads(Path(meta_path).read_text(encoding='utf-8'))
+        trace_ids = [str(t) for t in meta.get('trace_ids') or trace_ids]
+    except (OSError, ValueError, TypeError):
+        pass
+    start = time.monotonic()
+    imported = import_results(scan_id, catalog, path=path,
+                              trace_ids=trace_ids)
+    if imported:
+        logger.info(
+            f'[rq:results] Loaded {imported:n} pairs from the results '
+            f'file in {time.monotonic() - start:.1f}s'
+        )
+    if remove:
+        for candidate in (path, meta_path):
+            if candidate is None:
+                continue
+            try:
+                Path(candidate).unlink()
+            except OSError:
+                pass
+    return imported
+
+
+def has_results(scan_id):
+    """
+    Return True when a scan has results on disk.
+
+    :param scan_id: scan to check
+    :type scan_id: int
+    :rtype: bool
+    """
+    path = _results_path(scan_id)
+    return (
+        path is not None and path.exists() and path.stat().st_size > 0
+    )
+
+
+def remove_results(scan_id):
+    """
+    Delete the results file of a scan.
+
+    :param scan_id: scan whose results are deleted
+    :type scan_id: int
+    """
+    for path in (_results_path(scan_id), _results_meta_path(scan_id)):
+        if path is None:
+            continue
+        try:
+            path.unlink()
+        except OSError:
+            pass
